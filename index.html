@@ -251,7 +251,9 @@ void main(){
   }
   if(uPathO.z>0.0&&vG>0.5){ // dirt trails: a fine per-chunk mask, sharpened here so edges stay smooth at any angle
     float p=texture(uPath,((vW.xz-uPathO.xy)*2.0+0.5)/65.0).r;
-    p=smoothstep(0.05,0.95,p)*clamp((n.y-0.8)/0.1,0.0,1.0);
+    float p0=p; p=smoothstep(0.05,0.95,p)*clamp((n.y-0.8)/0.1,0.0,1.0);
+    float cut=smoothstep(0.03,0.35,p0)*(1.0-smoothstep(0.7,0.95,p0))*(1.0-smoothstep(0.94,0.99,n.y)); // the sloped wall of the cut shows raw, dark, freshly turned soil
+    base=mix(base,vec3(0.4,0.3,0.2)*(1.0+(t3-0.5)*0.3),cut*0.75);
     vec3 pc=vec3(0.56,0.45,0.31)*(1.0+(t2-0.5)*0.28+(t3-0.5)*0.22);
     pc=mix(pc,pc*0.84,smoothstep(0.3,0.75,p)*(1.0-smoothstep(0.85,1.0,p))*0.6); // worn, darker ruts toward the edges
     pc=mix(pc,vec3(0.64,0.6,0.54),smoothstep(0.8,0.92,vn(vW.xz*5.0+3.0))*0.45); // scattered pebbles
@@ -427,10 +429,16 @@ const tideAt=t=>0.12*Math.sin(t*0.35)+0.04*Math.sin(t*0.9+1.3); let TIDE=0; // m
 function heightAt(x,z){
   const cont=fbm(x*0.0022,z*0.0022,3);                 // big lowlands vs uplands
   const hills=fbm(x*0.011,z*0.011,4);                 // rolling hills
-  const ridge=1-Math.abs(perlin(x*0.005+40,z*0.005-40)); // mountain ridges
+  const rp=Math.abs(perlin(x*0.005+40,z*0.005-40)), ridge=1-(rp<0.06?rp*rp/0.12+0.03:rp); // mountain ridges, with the crest rounded off instead of a knife edge
   const up=clamp((cont+0.05)*2.2,0,1);
   let h=5+cont*26+hills*(13+up*14)+ridge*ridge*ridge*up*32+fbm(x*0.06,z*0.06,2)*0.8;
-  return h;
+  const hm=Math.max(0,h-24);
+  if(hm>0){ const m=hm/(hm+10), r1=1-Math.abs(perlin(x*0.018+7,z*0.018-3)), r2=1-Math.abs(perlin(x*0.045-19,z*0.045+5));
+    const top=1-0.85*sstep(6,13,hm); // crags fade out toward the snowy summits so the peaks stay smooth
+    h+=m*top*(r1*r1*9+r2*r2*r1*3.5-6.5); } // mountains only: sharp ridgelines, gullies and crags, fading in from the foothills
+  h+=hm*hm/(hm+8)*1.4; // mountains: ground above ~24 m is stretched upward, gently at first, so lower hills keep their height
+  const tr=trailAt(x,z,h);
+  return h-tr*lerp(0.45,0.14,TRAIL_OLD)+TRAIL_LIP; // trails sit lower than the ground beside them: a crisp, deeper cut on freshly dug stretches, a shallow settled dip where they're old
 }
 // cached height at whole-number grid points (groundAt is called many times per frame)
 const HC=1<<16, HK=new Int32Array(HC*2).fill(0x7fffffff), HV=new Float32Array(HC);
@@ -463,18 +471,25 @@ function groundColor(x,z,h,ny,r){
 function landColor(x,z,h,ny,r){
   if(h>40) return jitter(ny>0.7?COL.rock2:COL.rock,r,.1); // bare rock under the snow caps, which are their own layer
 
-  if(ny<0.72) return jitter(r>0.5?COL.rock:COL.rock2,r,.1);
-  if(h>30) return jitter(mix3(COL.rock2,COL.dry,ny-0.72),r,.1);
-  if(ny<0.85) return jitter(COL.dirt,r,.12);
+  // rock, dirt and grass fade into each other by slope over soft, wobbly bands instead of switching at hard lines
+  const nw=ny+fbm(x*0.07+3,z*0.07-5,2)*0.09;
+  const rockK=1-sstep(0.64,0.8,nw), dirtK=1-sstep(0.78,0.92,nw);
+  let rk=COL.rock2; if(rockK>0){ if(h>24){ const b=Math.sin(h*1.6+fbm(x*0.05,z*0.05,2)*4); rk=mix3(b<-0.5?[.38,.35,.33]:COL.rock2,COL.rock,sstep(0.1,0.5,b)); } // layered rock bands on mountain cliffs
+    else rk=mix3(COL.rock2,COL.rock,sstep(0.3,0.7,r)); }
   const t=clamp(fbm(x*0.03,z*0.03,2)*1.5+0.5,0,1), dry=clamp((h-18)/12,0,1);
-  return jitter(mix3(mix3(COL.grassA,COL.grassB,t),COL.dry,dry),r,.1);
+  let gr=mix3(mix3(COL.grassA,COL.grassB,t),COL.dry,dry);
+  gr=mix3(gr,mix3(COL.rock2,COL.dry,clamp(nw-0.72,0,1)),sstep(27,33,h)); // high slopes thin out to stony, dry turf
+  const dt=mix3(COL.dirt,mix3(COL.dirt,COL.rock2,0.45),sstep(24,34,h)); // dirt turns gravelly higher up, closer to the rock colour
+  return jitter(mix3(mix3(gr,dt,dirtK),rk,rockK),r,.1);
 }
 
 // how much snow lies on a spot: above 0 it's covered; high, flat ground holds the most, with ragged edges
 function snowCover(x,z,h,ny){ return (h-40.5)/3+fbm(x*0.09+21,z*0.09-13,2)*1.6+(ny-0.72)*5; }
 // winding dirt trails: thin contour lines of a noise field, switched on and off in patches so they start and end in the middle of nowhere
+let TRAIL_LIP=0; // height of the low ridge of turned-up earth thrown onto the bank beside freshly dug stretches
+let TRAIL_OLD=0; // how old and grown-over the trail is at the last spot trailAt looked at (0 = freshly dug edge, 1 = ancient, soft)
 const PATH=[.56,.45,.31], sstep=(a,b,v)=>{ const t=clamp((v-a)/(b-a),0,1); return t*t*(3-2*t); };
-function trailAt(x,z,h){
+function trailAt(x,z,h){ TRAIL_LIP=0;
   if(h<WATER+0.3||h>32) return 0;
   const m=sstep(0.02,0.1,fbm(x*0.004-77,z*0.004+33,2))*sstep(WATER+0.3,WATER+0.9,h); if(m<=0) return 0;
   // distance to the trail's centre line in metres (value / slope of the field), so the width stays the same in every direction
@@ -484,8 +499,11 @@ function trailAt(x,z,h){
   const gr=Math.hypot(F(x+e,z)-F(x-e,z),F(x,z+e)-F(x,z-e))/(2*e);
   const d=Math.abs(f)/Math.max(gr,1e-5);
   const wk=clamp(0.95+fbm(x*0.03+5,z*0.03+9,2)*1.6,0.45,1.6); // width swells and narrows along the trail
-  const wob=fbm(x*0.28-3,z*0.28+8,2)*0.7; // ragged, uneven edges
-  return (1-sstep(0.9*wk,2.4*wk,d+wob))*m;
+  // some stretches were dug out on purpose (sharp, clean edge), others are so old the grass has crept back over a soft, ragged edge
+  const old=sstep(-0.06,0.14,fbm(x*0.03+61,z*0.03-17,2)); TRAIL_OLD=old;
+  const wob=fbm(x*0.28-3,z*0.28+8,2)*0.7*old, mid=1.65*wk, bw=lerp(1.7,1.5*wk,old); // fresh cuts keep a clean, straight wall that spans more than one ground step, so it doesn't break into a sawtooth
+  TRAIL_LIP=(1-old)*m*sstep(mid+0.2,mid+1.4,d)*(1-sstep(mid+1.6,mid+3.0,d))*0.1; // spoil heaped along the edge where it was dug with a hoe or shovel
+  return (1-sstep(mid-bw/2,mid+bw/2,d+wob))*m;
 }
 // short village lanes that branch off the road to cabins set further back; narrower than the trails
 let SPK=null, SPV=[];
@@ -887,6 +905,93 @@ function wellWater(uM){ if(uM&&uM!==shader.u.uModel) return; const u=shader.u; /
     gl.uniform1f(u.uEmit,0.85); for(let k=0;k<2;k++){ const a=t*0.4+k*2.6, rr=0.2+0.08*Math.sin(t*0.7+k); set(M4.chain(B,M4.trans(Math.cos(a)*rr,0.006,Math.sin(a)*rr),M4.rotY(-a),M4.scale(0.07,1,0.03))); WellM.glint.draw(); } // light glinting off the surface
     gl.uniform1f(u.uEmit,0); } }
 { const dh=drawHunters; drawHunters=function(uM,near){ dh(uM,near); wellWater(uM); }; } // drawn with the villagers
+// no creature ever appears inside a village (its houses, well and farm, plus a margin): a spawn that lands there is dropped and tried again elsewhere
+{ const inV=(x,z)=>villagesNear(x,z,8).length>0;
+  const W=(f,arr)=>function(...a){ for(let k=0;k<6;k++){ const L0=arr(), n=L0.length, r=f(...a), L=arr();
+      if(L.length>n&&L.slice(n).some(c=>inV(c.x,c.z))){ for(const c of L.slice(n)) c.carry?.dispose?.(); L.splice(n); continue; } return r; } };
+  spawnBeast=W(spawnBeast,()=>Beasts); spawnDrake=W(spawnDrake,()=>Drakes); spawnPeg=W(spawnPeg,()=>Pegs); spawnGolem=W(spawnGolem,()=>Golems);
+  spawnTreant=W(spawnTreant,()=>Treants); spawnSnake=W(spawnSnake,()=>Snakes); spawnCroc=W(spawnCroc,()=>Crocs); spawnGiraffe=W(spawnGiraffe,()=>Giraffes);
+  spawnSwan=W(spawnSwan,()=>Swans); spawnFish=W(spawnFish,()=>Fishes); }
+
+// ---------- sound: every effect is made on the spot with the browser's audio engine (no sound files). Footsteps by ground type, swimming, landing, the stone swing and its hits, falling trees, pickups, the cook's fire, javelins, villagers babbling as they talk, and a soft bed of wind and birdsong. M mutes ----------
+const Snd={ ctx:null, out:null, noise:null, on:true, wind:null, last:{}, step:null, ground:true, swing:-1, rocks:0, inv:false, fall:0, says:new WeakMap(), flies:new WeakMap(), bird:4, fx:false }; // fx:false = only the ambient wind and birdsong play for now
+function sndInit(){ if(Snd.ctx) { if(Snd.ctx.state==='suspended') Snd.ctx.resume(); return; }
+  const AC=window.AudioContext||window.webkitAudioContext; if(!AC) return; const c=Snd.ctx=new AC();
+  Snd.out=c.createGain(); Snd.out.gain.value=Snd.on?0.8:0; Snd.out.connect(c.destination);
+  const b=Snd.noise=c.createBuffer(1,c.sampleRate*2,c.sampleRate), d=b.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+  const src=c.createBufferSource(); src.buffer=b; src.loop=true; const lp=c.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=380; const g=c.createGain(); g.gain.value=0.025; // wind: low hiss that rises and falls
+  src.connect(lp); lp.connect(g); g.connect(Snd.out); src.start(); Snd.wind=g;
+  const fs=c.createBufferSource(); fs.buffer=b; fs.loop=true; fs.playbackRate.value=0.6; const fl=c.createBiquadFilter(); fl.type='lowpass'; fl.frequency.value=520; const fg=c.createGain(); fg.gain.value=0; // the fire's low, breathing roar
+  const fp=c.createStereoPanner?c.createStereoPanner():null; fs.connect(fl); fl.connect(fg); if(fp){ fg.connect(fp); fp.connect(Snd.out); } else fg.connect(Snd.out); fs.start(0,0.7); Snd.fire={g:fg,p:fp,f:fl}; }
+addEventListener('keydown',e=>{ sndInit(); if(e.code==='KeyM'&&!e.repeat){ Snd.on=!Snd.on; if(Snd.out) Snd.out.gain.value=Snd.on?0.8:0; if(typeof rockSay==='function') rockSay(Snd.on?'Sound on':'Sound off (M)'); } });
+addEventListener('mousedown',sndInit); addEventListener('touchstart',sndInit);
+function sndPos(x,z){ if(x==null) return [1,0]; const d=Math.hypot(x-P.x,z-P.z), v=1/(1+d*d*0.012); if(d>45) return null; // quieter with distance, panned left or right of the camera
+  const e=Cam.eye, t=Cam.tgt; let fx=t[0]-e[0], fz=t[2]-e[2]; const l=Math.hypot(fx,fz)||1; fx/=l; fz/=l; const dx=x-e[0], dz=z-e[2], dl=Math.hypot(dx,dz)||1;
+  return [v,clamp((dx*(-fz)+dz*fx)/dl*-0.8,-0.8,0.8)]; }
+function sndBus(gain,pan,t0){ const c=Snd.ctx, g=c.createGain(); g.gain.value=0; let n=g; if(pan&&c.createStereoPanner){ const p=c.createStereoPanner(); p.pan.value=pan; g.connect(p); p.connect(Snd.out); } else g.connect(Snd.out); return g; }
+function sndNoise(o){ const c=Snd.ctx; if(!c||!Snd.on||(!Snd.fx&&!o.amb)) return; const sp=sndPos(o.x,o.z); if(!sp) return; const t0=c.currentTime+(o.at||0), dur=o.dur||0.1;
+  const s=c.createBufferSource(); s.buffer=Snd.noise; s.playbackRate.value=o.rate||1; const f=c.createBiquadFilter(); f.type=o.type||'bandpass'; f.frequency.setValueAtTime(o.f||1000,t0); if(o.f2) f.frequency.exponentialRampToValueAtTime(o.f2,t0+dur); f.Q.value=o.q||1;
+  const g=sndBus(0,sp[1]); g.gain.setValueAtTime(0.0001,t0); g.gain.linearRampToValueAtTime((o.gain||0.2)*sp[0],t0+(o.att||0.005)); g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+  s.connect(f); f.connect(g); s.start(t0,Math.random()*1.5); s.stop(t0+dur+0.05); }
+function sndTone(o){ const c=Snd.ctx; if(!c||!Snd.on||(!Snd.fx&&!o.amb)) return; const sp=sndPos(o.x,o.z); if(!sp) return; const t0=c.currentTime+(o.at||0), dur=o.dur||0.1;
+  const s=c.createOscillator(); s.type=o.type||'sine'; s.frequency.setValueAtTime(o.f||440,t0); if(o.f2) s.frequency.exponentialRampToValueAtTime(o.f2,t0+dur);
+  let n=s; if(o.lp){ const f=c.createBiquadFilter(); f.type='lowpass'; f.frequency.value=o.lp; s.connect(f); n=f; }
+  const g=sndBus(0,sp[1]); g.gain.setValueAtTime(0.0001,t0); g.gain.linearRampToValueAtTime((o.gain||0.1)*sp[0],t0+(o.att||0.005)); g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+  n.connect(g); s.start(t0); s.stop(t0+dur+0.05); }
+const SFX={
+  step(kind,x,z){ const v=0.7+Math.random()*0.6;
+    if(kind==='snow'){ sndNoise({x,z,f:2600,q:0.7,dur:0.14,gain:0.12*v,type:'highpass'}); sndNoise({x,z,f:700,q:1,dur:0.1,gain:0.06*v}); }
+    else if(kind==='sand'){ for(let i=0;i<6;i++) sndNoise({x,z,f:1800+Math.random()*2800,q:2.5,dur:0.012+Math.random()*0.02,gain:(0.02+Math.random()*0.03)*v,at:Math.random()*0.1}); // grains crunching and shifting underfoot
+      sndNoise({x,z,f:1300,f2:450,q:0.6,dur:0.18,gain:0.07*v,type:'lowpass',att:0.035}); }
+    else if(kind==='water'){ sndNoise({x,z,f:1900,f2:550,q:0.8,dur:0.24,gain:0.13*v,att:0.02}); sndNoise({x,z,f:450,q:0.7,dur:0.16,gain:0.07*v,type:'lowpass'}); // a slosh as the foot goes through the water
+      for(let i=0;i<2;i++){ const f=900+Math.random()*700; sndTone({x,z,f,f2:f*1.8,dur:0.05,gain:0.018*v,at:0.08+i*0.06+Math.random()*0.04}); } }
+    else if(kind==='wood'){ sndTone({x,z,f:150,f2:110,dur:0.08,gain:0.12*v,type:'triangle'}); sndNoise({x,z,f:1500,q:2,dur:0.04,gain:0.05*v}); }
+    else { sndNoise({x,z,f:2600+Math.random()*900,q:0.5,dur:0.12,gain:0.03*v,att:0.02}); sndNoise({x,z,f:3400+Math.random()*800,q:0.6,dur:0.09,gain:0.018*v,att:0.015,at:0.035}); sndNoise({x,z,f:380,q:0.7,dur:0.06,gain:0.025*v,type:'lowpass'}); } }, // grass and dirt: a soft swish of blades with a muffled pad underneath
+  stroke(x,z){ sndNoise({x,z,f:1400,f2:500,q:0.7,dur:0.32,gain:0.14,type:'lowpass',att:0.04}); },
+  land(kind,x,z){ if(kind==='water'){ SFX.splash(0.6,x,z); return; }
+    if(kind==='sand'){ sndNoise({x,z,f:300,q:0.7,dur:0.14,gain:0.1,type:'lowpass'}); for(let i=0;i<9;i++) sndNoise({x,z,f:1800+Math.random()*2800,q:2.5,dur:0.015+Math.random()*0.02,gain:0.03+Math.random()*0.03,at:Math.random()*0.16}); return; }
+    if(kind==='wood'){ sndNoise({x,z,f:320,q:0.7,dur:0.16,gain:0.28,type:'lowpass'}); sndTone({x,z,f:90,f2:55,dur:0.12,gain:0.12}); return; }
+    sndNoise({x,z,f:240,q:0.7,dur:0.13,gain:0.09,type:'lowpass'}); sndNoise({x,z,f:2400,q:0.5,dur:0.24,gain:0.045,att:0.012}); sndNoise({x,z,f:3600,q:0.6,dur:0.16,gain:0.025,att:0.01,at:0.05}); }, // a soft thump into grass with the blades rustling
+  splash(k,x,z){ sndNoise({x,z,f:2000,q:0.5,dur:0.5*k+0.15,gain:0.22*k,type:'highpass',att:0.01}); sndNoise({x,z,f:1200,f2:300,q:0.7,dur:0.45*k+0.1,gain:0.3*k,att:0.01}); sndTone({x,z,f:130,f2:60,dur:0.18,gain:0.12*k}); // the body hitting the water, then droplets falling back
+    const n=3+Math.round(k*5); for(let i=0;i<n;i++){ const f=800+Math.random()*1200; sndTone({x,z,f,f2:f*1.7,dur:0.05,gain:0.025*k,at:0.15+Math.random()*0.5*k}); } },
+  jump(x,z){ sndNoise({x,z,f:700,f2:1400,q:0.8,dur:0.12,gain:0.05}); },
+  swing(){ sndNoise({f:350,f2:1500,q:1.4,dur:0.3,gain:0.1,att:0.12}); },
+  hitSmall(x,z){ sndTone({x,z,f:240,f2:150,dur:0.13,gain:0.22,type:'triangle'}); sndNoise({x,z,f:900,q:1.2,dur:0.07,gain:0.15}); sndNoise({x,z,f:3200,q:1,dur:0.25,gain:0.04,type:'highpass',at:0.03}); }, // a woody thock and a rustle of leaves
+  hitBig(x,z){ sndNoise({x,z,f:260,q:0.8,dur:0.18,gain:0.3,type:'lowpass'}); sndTone({x,z,f:95,f2:70,dur:0.16,gain:0.15}); },
+  creak(x,z){ sndTone({x,z,f:95,f2:55,dur:0.9,gain:0.07,type:'sawtooth',lp:500,att:0.2}); sndTone({x,z,f:140,f2:90,dur:0.6,gain:0.04,type:'sawtooth',lp:700,at:0.3,att:0.15}); },
+  crash(x,z){ sndNoise({x,z,f:650,q:0.6,dur:0.9,gain:0.45,type:'lowpass'}); sndNoise({x,z,f:3000,q:0.7,dur:0.7,gain:0.1,type:'highpass',at:0.05}); sndTone({x,z,f:70,f2:40,dur:0.4,gain:0.18}); },
+  pickup(x,z){ sndNoise({x,z,f:2400,q:5,dur:0.05,gain:0.2}); sndNoise({x,z,f:1800,q:5,dur:0.06,gain:0.16,at:0.07}); },
+  ui(open){ sndTone({f:open?660:440,f2:open?880:330,dur:0.07,gain:0.05,type:'triangle'}); },
+  crackle(x,z,h){ const r=Math.random(); if(r<0.12){ sndNoise({x,z,f:700+Math.random()*300,q:1.2,dur:0.07,gain:(0.05+Math.random()*0.04)*(0.5+h)}); sndNoise({x,z,f:2200,q:2,dur:0.03,gain:0.03*(0.5+h),at:0.01}); return; } // now and then a log pops
+    const n=1+Math.floor(Math.random()*3); for(let i=0;i<n;i++) sndNoise({x,z,f:1400+Math.random()*2600,q:3,dur:0.01+Math.random()*0.025,gain:(0.015+Math.random()*0.04)*(0.5+h),at:i*(0.012+Math.random()*0.03)}); }, // small clusters of soft snaps
+  throwJ(x,z){ sndNoise({x,z,f:600,f2:2400,q:2,dur:0.35,gain:0.12,att:0.05}); },
+  babble(x,z,base,n){ for(let i=0;i<n;i++) sndTone({x,z,f:base*(0.85+Math.random()*0.5),dur:0.055,gain:0.035,type:'square',lp:1300,at:i*0.075}); }, // a little burble per speech bubble
+  bird(){ const x=P.x+(Math.random()-0.5)*40, z=P.z+(Math.random()-0.5)*40, n=2+Math.floor(Math.random()*3), f=2200+Math.random()*1500;
+    for(let i=0;i<n;i++) sndTone({x,z,f:f,f2:f*(1.3+Math.random()*0.4),dur:0.07,gain:0.03,at:i*0.13,amb:1}); }
+};
+function sndGround(){ const h=groundAt(P.x,P.z); if(h>40) return 'snow'; if(Math.abs(P.y-h)>0.25) return 'wood'; if(h<WATER+TIDE-0.04) return 'water';
+  if(h<WATER+3&&(h+fbm(P.x*0.08+11,P.z*0.08-7,2)*0.9-(WATER+0.8))/1.4<0.5) return 'sand'; return 'grass'; } // sand wherever the ground looks sandy, matching the shore's colour // standing above the ground means a dock or a floor
+function updateSound(dt){ const c=Snd.ctx; if(!c||!Snd.on) return; const t=c.currentTime;
+  if(Snd.wind) Snd.wind.gain.setTargetAtTime(0.015+0.025*(0.5+0.5*Math.sin(t*0.13)*Math.sin(t*0.31)),t,0.5);
+  const swim=(Peasant.sw||0)>0.3, ph=Math.floor((P.phase||0)/Math.PI);
+  if(Snd.step!==ph){ if(Snd.step!=null&&!P.ride&&(P.speed||0)>0.4){ if(swim) SFX.stroke(); else if(P.onGround!==false) SFX.step(sndGround()); } Snd.step=ph; } // one sound per footfall (or stroke)
+  const gnd=P.onGround!==false;
+  if(swim&&!Snd.swim&&!P.ride) SFX.splash(Snd.ground?0.45:1); Snd.swim=swim; // into deep water: a big splash when jumping or falling in
+  if(gnd!==Snd.ground&&!swim&&!P.ride){ const k=sndGround(); if(gnd) SFX.land(k); else if(k==='water') SFX.splash(0.3); else SFX.jump(); } Snd.ground=gnd;
+  if(typeof Chop!=='undefined'){ if(Chop.k>=0&&Snd.swing<0) SFX.swing(); Snd.swing=Chop.k; }
+  if(typeof Inv!=='undefined'){ if(Inv.rock>Snd.rocks) SFX.pickup(); Snd.rocks=Inv.rock; if(Inv.open!==Snd.inv) SFX.ui(Inv.open); Snd.inv=Inv.open; }
+  if(typeof Wild!=='undefined'){ if(Wild.fall.length>Snd.fall){ const f=Wild.fall[Wild.fall.length-1]; SFX.creak(f.o.x,f.o.z); } Snd.fall=Wild.fall.length;
+    for(const f of Wild.fall) if(f.st===1&&!f.snd){ f.snd=1; SFX.crash(f.o.x+Math.sin(f.yaw)*1.5,f.o.z+Math.cos(f.yaw)*1.5); } }
+  if(typeof CookNpcs!=='undefined') for(const a of CookNpcs.values()){ const f=a.f; if(!f||Math.hypot(f.x-P.x,f.z-P.z)>14) continue; if(Math.random()<dt*(2+5*f.heat)) SFX.crackle(f.x,f.z,f.heat); } // the cook's fire pops and crackles
+  if(Snd.fire){ let best=null, bd=1e9; if(typeof CookNpcs!=='undefined') for(const a of CookNpcs.values()){ const f=a.f; if(!f) continue; const d=Math.hypot(f.x-P.x,f.z-P.z); if(d<bd){ bd=d; best=f; } }
+    let v=0, pan=0; if(Snd.fx&&best&&bd<18){ const sp=sndPos(best.x,best.z); if(sp){ v=sp[0]*(0.02+0.06*clamp(best.heat||0,0,1))*(0.75+0.25*Math.sin(t*2.3)*Math.sin(t*0.9+1)); pan=sp[1]; } }
+    Snd.fire.g.gain.setTargetAtTime(v,t,0.2); if(Snd.fire.p) Snd.fire.p.pan.setTargetAtTime(pan,t,0.2); Snd.fire.f.frequency.setTargetAtTime(420+260*(best?clamp(best.heat||0,0,1):0),t,0.3); }
+  const npcs=[...(typeof Farmers!=='undefined'?Farmers.values():[]),...(typeof Hunters!=='undefined'?Hunters.values():[]),...(typeof CookNpcs!=='undefined'?CookNpcs.values():[])];
+  for(const a of npcs){ if(a.sayT>0&&a.sayText&&Snd.says.get(a)!==a.sayText){ const base=a.f&&a.f.spit!==undefined?250:(a.fly?125:115); SFX.babble(a.x,a.z,base,Math.min(8,3+Math.floor(a.sayText.length/8))); } Snd.says.set(a,a.sayT>0?a.sayText:null);
+    if(a.fly){ const n=a.fly.length; if(n>(Snd.flies.get(a)||0)) SFX.throwJ(a.x,a.z); Snd.flies.set(a,n); } }
+  if((Snd.bird-=dt)<=0){ Snd.bird=5+Math.random()*12; if(!swim) SFX.bird(); } }
+{ const uh=updateHunters; updateHunters=function(dt){ uh(dt); updateSound(dt); }; } // runs every frame alongside the villagers
+if(typeof rockImpact==='function'){ const ri=rockImpact; rockImpact=function(){ const T=Chop.tgt; if(T&&Math.hypot(T.o.x-P.x,T.o.z-P.z)<=2.6){ if(T.kind==='sap') SFX.hitSmall(T.o.x,T.o.z); else SFX.hitBig(T.o.x,T.o.z); } return ri(); }; } // the stone's impact on a trunk
 
 // the village farm: furrowed rows of wheat and cabbages, a rail fence with a gate toward the road, and a scarecrow; returns its colliders
 const SOIL=[.42,.3,.19], WHEAT=[.86,.72,.36], STALK=[.66,.6,.3], CABB=[.42,.62,.3];
@@ -921,7 +1026,39 @@ function addFarm(g,f){
   return out;
 }
 
+// lamp post beside a trail: a stone footing, a squared timber post and an iron arm with a lantern hung out over the path; returns its collider
+const LMPIRON=[.17,.16,.16], LMPGLASS=[1,.84,.46];
+function addLamp(g,x,y,z,dx,dz,R){
+  const yaw=Math.atan2(dx,dz), H=2.7+R()*0.3, arm=0.62;
+  g.blob(x,y+0.06,z,0.5,0.3,0.5,jitter(COL.rock2,R(),.15),R()*6,6);
+  g.box(x,y+H/2,z,0.16,H,0.16,jitter(POST,R(),.15),yaw);
+  g.box(x,y+H+0.05,z,0.22,0.1,0.22,LMPIRON,yaw); // cap
+  g.box(x+dx*arm/2,y+H-0.18,z+dz*arm/2,0.05,0.05,arm+0.1,LMPIRON,yaw); // arm out over the path
+  limb(g,[x+dx*0.08,y+H-0.6,z+dz*0.08],[x+dx*arm*0.7,y+H-0.2,z+dz*arm*0.7],0.025,0.02,LMPIRON); // brace
+  const lx=x+dx*arm, lz=z+dz*arm, ly=y+H-0.62;
+  g.box(lx,ly+0.3,lz,0.03,0.2,0.03,LMPIRON,yaw); // hook
+  g.box(lx,ly,lz,0.19,0.26,0.19,LMPGLASS,yaw,false); // glass
+  g.box(lx,ly+0.15,lz,0.26,0.04,0.26,LMPIRON,yaw); g.box(lx,ly-0.15,lz,0.24,0.04,0.24,LMPIRON,yaw);
+  for(const [a,b] of [[-1,-1],[1,-1],[-1,1],[1,1]]){ const c=Math.cos(yaw), s=Math.sin(yaw), ox=a*0.11, oz=b*0.11; g.box(lx+ox*c+oz*s,ly,lz-ox*s+oz*c,0.03,0.28,0.03,LMPIRON,yaw); }
+  g.cone(lx,ly+0.17,lz,0.18,0.14,4,LMPIRON,yaw+0.785); // little roof
+  return {x,z,r:0.2,top:y+H+0.1};
+}
+
 // ---------- chunk generation ----------
+// giant swirl stones keep at least MONO_GAP metres apart: where two would be closer, only the one with the higher fixed priority is built
+const MONO_GAP=150, MonoC=new Map();
+const monoPri=(cx,cz)=>hash2(cx*1291+7,cz*2971-3);
+function monoCand(cx,cz){ const k=(typeof SEED!=='undefined'?SEED:0)+':'+cx+','+cz; if(MonoC.has(k)) return MonoC.get(k);
+  const ox=cx*CHUNK, oz=cz*CHUNK, mr=rng(hash2(cx*613+29,cz*421-17)), vils=villagesNear(ox+CHUNK/2,oz+CHUNK/2,CHUNK);
+  const slope=(x,z)=>{ const e=0.7; return Math.hypot(heightAt(x+e,z)-heightAt(x-e,z),heightAt(x,z+e)-heightAt(x,z-e))/(2*e); };
+  let m=null; if(mr()<0.05){ for(let t=0;t<8&&!m;t++){ const x=ox+5+mr()*(CHUNK-10), z=oz+5+mr()*(CHUNK-10), h=groundAt(x,z);
+    if(h<WATER+2||h>34||slope(x,z)>0.45||pathAt(x,z,h)>0.02||inVillage(vils,x,z,8)) continue; m={x,z}; } }
+  MonoC.set(k,m); return m; }
+function monoKeeps(cx,cz,me){ const R=Math.ceil(MONO_GAP/CHUNK)+1, p=monoPri(cx,cz);
+  for(let dz=-R;dz<=R;dz++) for(let dx=-R;dx<=R;dx++){ if(!dx&&!dz) continue; const c=monoCand(cx+dx,cz+dz);
+    if(!c||Math.hypot(c.x-me.x,c.z-me.z)>=MONO_GAP) continue; const q=monoPri(cx+dx,cz+dz);
+    if(q>p||(q===p&&(dz>0||(dz===0&&dx>0)))) return false; }
+  return true; }
 function buildChunk(cx,cz){
   const g=new Geo(), ox=cx*CHUNK, oz=cz*CHUNK, N=CHUNK+1;
   const H=new Float32Array(N*N);
@@ -1018,8 +1155,10 @@ function buildChunk(cx,cz){
   const slopeAt=(x,z)=>{ const e=0.7; const dx=heightAt(x+e,z)-heightAt(x-e,z), dz=heightAt(x,z+e)-heightAt(x,z-e); return Math.hypot(dx,dz)/(2*e); };
   const forest=(x,z)=>fbm(x*0.006+100,z*0.006-50,3);
   let mono=null; const mr=rng(hash2(cx*613+29,cz*421-17)), rg=new Geo();
-  if(mr()<0.008){ for(let t=0;t<8&&!mono;t++){ const x=ox+5+mr()*(CHUNK-10), z=oz+5+mr()*(CHUNK-10), h=groundAt(x,z);
-    if(h<WATER+2||h>34||slopeAt(x,z)>0.45||pathAt(x,z,h)>0.02||(dk&&nearDock(dk,x,z,6))||inVillage(vils,x,z,8)) continue; mono={x,z,r:3.2}; } }
+  // 5% of patches roll for a giant swirl-carved stone
+    if(mr()<0.05){ for(let t=0;t<8&&!mono;t++){ const x=ox+5+mr()*(CHUNK-10), z=oz+5+mr()*(CHUNK-10), h=groundAt(x,z);
+    if(h<WATER+2||h>34||slopeAt(x,z)>0.45||pathAt(x,z,h)>0.02||inVillage(vils,x,z,8)) continue; mono={x,z,r:3.2}; } }
+  if(mono&&((dk&&nearDock(dk,mono.x,mono.z,6))||!monoKeeps(cx,cz,mono))) mono=null; // too near a dock, or another swirl stone within 150 m
   if(mono){ let y=groundAt(mono.x,mono.z); for(let i=0;i<8;i++) y=Math.min(y,groundAt(mono.x+Math.cos(i*0.785)*2.8,mono.z+Math.sin(i*0.785)*2.8));
     trees.push(addMonolith(g,rg,mono.x,y-0.3,mono.z,mr)); sp.push(mono); }
   for(let k=0;k<90;k++){
@@ -1043,11 +1182,31 @@ function buildChunk(cx,cz){
     const x=ox+R()*CHUNK, z=oz+R()*CHUNK, h=groundAt(x,z), r=R();
     if(h<WATER+0.5||pathAt(x,z,h)>0.1||(dk&&nearDock(dk,x,z,1.2))||(mono&&Math.hypot(x-mono.x,z-mono.z)<5)||inVillage(vils,x,z,0)) continue;
     if(r<0.45 && h<30 && slopeAt(x,z)<0.6) addBush(g,x,h-0.05,z,r,R); else if(slopeAt(x,z)>0.7) addRock(new Geo(),x,h-0.1,z,r,R); // too steep: built aside and dropped, so the dice stay in step and nothing else moves
-    else { const sk='st'+x.toFixed(2)+','+z.toFixed(2), sg=new Geo(), parts=[], gb=sg.blob; sg.blob=function(bx,by,bz,sx,sy,sz,col,...a){ const st=this.d.length; gb.call(this,bx,by,bz,sx,sy,sz,col,...a); const rg=[st,this.d.length]; if(col&&col[0]===.36&&col[1]===.5&&parts.length) parts[0].r.push(rg); else parts.push({x:bx,z:bz,r:[rg],m:Math.max(sx,sz,sy*1.2)}); }; addRock(sg,x,h-0.1,z,r,R); // each stone of a cluster recorded on its own
+    else { const sk='st'+x.toFixed(2)+','+z.toFixed(2), sg=new Geo(), parts=[], gb=sg.blob; sg.blob=function(bx,by,bz,sx,sy,sz,col,...a){ const st=this.d.length; gb.call(this,bx,by,bz,sx,sy,sz,col,...a); const rg=[st,this.d.length]; if(col&&col[0]===.36&&col[1]===.5&&parts.length) parts[0].r.push(rg); else parts.push({x:bx,z:bz,r:[rg],m:Math.max(sx,sz,sy*1.2),w:Math.max(sx,sz)*0.6,sx:sx*0.6,sz:sz*0.6,rot:+a[0]||0,ty:by+sy*0.6}); }; // a blob is drawn at 0.6 of its nominal size: these are the half-widths and top of the stone you see
+      addRock(sg,x,h-0.1,z,r,R); // each stone of a cluster recorded on its own
       const rr=Math.max(0,...rockCols.map(c=>c.r!=null?c.r:Math.max(c.hx||0,c.hz||0)));
-      if(rr<0.8){ const PS=window.PickStones||(window.PickStones=new Map()); parts.forEach((p,i)=>{ const k=sk+':'+i; if(p.m>0.72){ for(const [a,b] of p.r) for(let j=a;j<b;j++) g.d.push(sg.d[j]); return; } if(PS.has(k)) return; const pg=new Geo(); for(const [a,b] of p.r) for(let j=a;j<b;j++) pg.d.push(sg.d[j]); PS.set(k,{key:k,x:p.x,z:p.z,y:h-0.1,g:pg,r:rr,cx,cz,seed:SEED}); }); } // the smaller stones lie loose, to be picked up (E)
+      if(rr<0.8){ const PS=window.PickStones||(window.PickStones=new Map()); parts.forEach((p,i)=>{ const k=sk+':'+i; if(p.m>0.72){ for(const [a,b] of p.r) for(let j=a;j<b;j++) g.d.push(sg.d[j]); trees.push({x:p.x,z:p.z,hx:p.sx*0.88,hz:p.sz*0.88,c:Math.cos(p.rot),s:Math.sin(p.rot),top:p.ty}); return; } /* too big to pick up: it stays put and blocks the way, with a footprint shaped and turned like the stone itself */
+        const col={x:p.x,z:p.z,r:p.w*0.85,top:Math.min(p.ty,groundAt(p.x,p.z)+(typeof STEPN!=='undefined'?STEPN:0.4)-0.03),loose:1}; // a loose stone is something to step up onto, never a wall
+        if(PS.has(k)){ const e=PS.get(k); if(e&&!e.picked&&e.col) trees.push(e.col); return; } const pg=new Geo(); for(const [a,b] of p.r) for(let j=a;j<b;j++) pg.d.push(sg.d[j]); trees.push(col); PS.set(k,{key:k,x:p.x,z:p.z,y:h-0.1,g:pg,r:rr,cx,cz,seed:SEED,col}); }); } // the smaller stones lie loose, to be picked up (E)
       else { for(let i=0;i<sg.d.length;i++) g.d.push(sg.d[i]); trees.push(...rockCols); } }
   }
+  // now and then a lamp post stands at the side of a trail (own dice, so nothing else moves)
+  { const lr=rng(hash2(cx*263+41,cz*571-23)), lamps=[];
+    if(lr()<0.45) for(let t=0;t<14&&lamps.length<2;t++){
+      let x=ox+2+lr()*(CHUNK-4), z=oz+2+lr()*(CHUNK-4); const side=lr()<0.5?1:-1;
+      if(trailAt(x,z,groundAt(x,z))<0.6) continue;
+      for(let i=0;i<3;i++){ const f=trailF(x,z), q=trailG(x,z), ql=Math.hypot(q[0],q[1])+1e-9, d=clamp(f/ql,-3,3); x-=q[0]/ql*d; z-=q[1]/ql*d; } // onto the centre line
+      const q=trailG(x,z), ql=Math.hypot(q[0],q[1])||1, nx=q[0]/ql*side, nz=q[1]/ql*side;
+      let e=0; for(let d=0.5;d<=5;d+=0.25){ const px=x+nx*d, pz=z+nz*d; if(pathAt(px,pz,groundAt(px,pz))<0.04){ e=d; break; } }
+      if(!e) continue;
+      const lx=x+nx*(e+0.45), lz=z+nz*(e+0.45), h=groundAt(lx,lz);
+      if(Math.floor(lx/CHUNK)!==cx||Math.floor(lz/CHUNK)!==cz) continue;
+      if(h<WATER+1.2||h>32||slopeAt(lx,lz)>0.5||pathAt(lx,lz,h)>0.1) continue;
+      if(inHouse(vils,lx,lz,0.8)||vils.some(v=>(v.well&&Math.hypot(lx-v.well.x,lz-v.well.z)<2.5)||(v.farm&&inFarm(v.farm,lx,lz,1)))) continue;
+      if((dk&&nearDock(dk,lx,lz,2))||(mono&&Math.hypot(lx-mono.x,lz-mono.z)<6)) continue;
+      if(sp.some(o=>Math.hypot(o.x-lx,o.z-lz)<o.r+0.9)||trees.some(o=>o.r==null&&Math.hypot(o.x-lx,o.z-lz)<(o.hx||0)+(o.hz||0)+0.8)) continue;
+      if(lamps.some(o=>Math.hypot(o.x-lx,o.z-lz)<14)) continue;
+      lamps.push({x:lx,z:lz}); trees.push(addLamp(g,lx,h,lz,-nx,-nz,lr)); } }
   const gg=new Geo(); // grass kept in its own mesh: skipped in the shadow pass and far away
   for(let k=0;k<650;k++){
     const x=ox+R()*CHUNK, z=oz+R()*CHUNK, h=groundAt(x,z);
@@ -1165,9 +1324,14 @@ const Peasant={
     const pit=sm*1.22, rol=Math.sin(ph2)*0.32*sm, lift=sm*0.16+st*Math.sin(ph2*0.8)*0.05;
     const B=M4.chain(base,M4.trans(0,bob-0.06+K.drop+lift,0),M4.trans(0,1.25,0),M4.rotX(pit),M4.rotY(rol),M4.trans(0,-1.25,0),M4.scale(SXZ,SY,SXZ)); // hips sit so the soles touch y=0, lowered to the lower foot on slopes
     const set=m=>gl.uniformMatrix4fv(this.uM||shader.u.uModel,false,m);
-    const T=M4.chain(B,M4.trans(0,LX,0),M4.rotY(tw*(1-sm))); // twisted upper body
+    // hatchet swing: the shoulders wind up to the right, then turn and lean through the chop
+    let sY=0, sL=0, sF=0; if(typeof Chop!=='undefined'&&Chop&&Chop.on&&Chop.tool==='axe'&&Chop.k>=0&&sv<0.5&&!P.ride){ const k=Chop.k, e=t=>t*t*(3-2*t);
+      if(k<0.4){ const t=e(k/0.4); sY=0.55*t; sL=-0.06*t; sF=-0.03*t; }
+      else if(k<0.55){ const t=e((k-0.4)/0.15); sY=lerp(0.55,-0.45,t); sL=lerp(-0.06,0.08,t); sF=lerp(-0.03,0.12,t); }
+      else { const t=e((k-0.55)/0.45); sY=lerp(-0.45,0,t); sL=lerp(0.08,0,t); sF=lerp(0.12,0,t); } }
+    const T=M4.chain(B,M4.trans(0,LX,0),M4.rotY(tw*(1-sm)+sY),M4.trans(0,0.75,0),M4.rotZ(sL),M4.rotX(sF),M4.trans(0,-0.75,0)); // twisted upper body
     set(M4.mul(T,M4.rotX(0.05*amt*(1-sv)))); this.torso.draw();
-    set(M4.chain(T,M4.trans(0,1.44,0),M4.rotY((hy-tw)*(1-sm)+Math.sin(phase*0.5)*0.08*amt*(1-sv)+Math.sin(ph2)*0.45*sm),M4.rotX(hp*(1-sm)-sm*1.05))); this.head.draw(); // swimming: face forward, turning to breathe
+    set(M4.chain(T,M4.trans(0,1.44,0),M4.rotY((hy-tw)*(1-sm)-sY*0.8+Math.sin(phase*0.5)*0.08*amt*(1-sv)+Math.sin(ph2)*0.45*sm),M4.rotX(hp*(1-sm)-sm*1.05-sF*0.7),M4.rotZ(-sL*0.7))); this.head.draw(); // swimming: face forward, turning to breathe
     const limb=(up,lo,m,bend,len)=>{ set(m); up.draw(); set(M4.chain(m,M4.trans(0,-len,0),M4.rotX(bend))); lo.draw(); };
     // arms: crawl windmill (reach, pull under, past the hip, high-elbow recovery) or a sideways sculling tread
     const TAU=Math.PI*2, cr=th=>((th%TAU)+TAU)%TAU;
@@ -1181,12 +1345,19 @@ const Peasant={
     const [xR,zR,ER]=arm(1,-sw-air*0.5-sit*0.75,0.08+air*0.7+land*0.15+sit*0.15,eR-sit*0.7,0);
     // (left arm drawn together with the right one below)
     { const H=typeof Chop!=='undefined'&&Chop&&Chop.on&&sv<0.5&&!P.ride; let X=xR, Z=zR, E=ER, X2=xL, Z2=zL, E2=EL; // both hands on the stone: held at the chest, or heaved overhead and brought down on a trunk
-      if(H){ const k=Chop.k, e=t=>t*t*(3-2*t); let hX=-0.95+0.12*xR, hE=-1.15;
+      let W=0, Yr=0, Rl=0; const AX=H&&Chop.tool==='axe'; // the hatchet: one-handed, right arm only; the left arm keeps walking and braces during the chop
+      if(AX){ const k=Chop.k, e=t=>t*t*(3-2*t), RL=-Math.PI/2; let aX=-0.45+0.15*xR, aE=-0.85, aZ=0.12, aW=0, aY=0, aR=0, bw=0;
+        if(k>=0){ bw=Math.sin(Math.PI*clamp(k,0,1));
+          if(k<0.4){ const t=e(k/0.4); aX=lerp(aX,-1.4,t); aE=lerp(-0.85,-0.4,t); aZ=lerp(0.12,0.1,t); aW=lerp(0,-0.45,t); aY=lerp(0,1.4,t); aR=lerp(0,RL,t); } // draws it back out to the side at chest height, elbow bent, wrist cocked
+          else if(k<0.55){ const t=e((k-0.4)/0.15); aX=lerp(-1.4,-1.35,t); aE=lerp(-0.4,-0.2,t); aZ=lerp(0.1,0.05,t); aW=lerp(-0.45,0.5,t); aY=lerp(1.4,-0.75,t); aR=RL; } // sweeps it round level into the trunk, arm straightening, wrist snapping through
+          else { const t=e((k-0.55)/0.45); aX=lerp(-1.35,aX,t); aE=lerp(-0.2,-0.85,t); aZ=lerp(0.05,0.12,t); aW=lerp(0.5,0,t); aY=lerp(-0.75,0,t); aR=lerp(RL,0,t); } }
+        X=aX; E=aE; Z=aZ; W=aW; Yr=aY; Rl=aR; X2=lerp(X2,-0.4,bw); Z2=lerp(Z2,-0.22,bw); E2=lerp(E2,-0.9,bw); }
+      else if(H){ const k=Chop.k, e=t=>t*t*(3-2*t); let hX=-0.95+0.12*xR, hE=-1.15;
         if(k>=0){ if(k<0.45){ const t=e(k/0.45); hX=lerp(-0.95,-2.95,t); hE=lerp(-1.15,-1.35,t); } else if(k<0.6){ const t=e((k-0.45)/0.15); hX=lerp(-2.95,-0.55,t); hE=lerp(-1.35,-0.35,t); } else { const t=e((k-0.6)/0.4); hX=lerp(-0.55,-0.95,t); hE=lerp(-0.35,-1.15,t); } }
         X=X2=hX; E=E2=hE; Z=-0.32; Z2=0.32; }
-      const LM=M4.chain(T,M4.trans(-0.39,1.38,0),M4.rotX(X2),M4.rotZ(Z2)), RM=M4.chain(T,M4.trans(0.39,1.38,0),M4.rotX(X),M4.rotZ(Z));
+      const LM=M4.chain(T,M4.trans(-0.39,1.38,0),M4.rotX(X2),M4.rotZ(Z2)), RM=M4.chain(T,M4.trans(0.39,1.38,0),M4.rotY(Yr),M4.rotX(X),M4.rotZ(Z),M4.rotY(Rl));
       limb(this.upperArm,this.foreArm,LM,E2,0.27); limb(this.upperArm,this.foreArm,RM,E,0.27);
-      if(H&&Chop.drawHeld){ const hr=M4.chain(RM,M4.trans(0,-0.27,0),M4.rotX(E),M4.trans(0,-0.3,0)), hl=M4.chain(LM,M4.trans(0,-0.27,0),M4.rotX(E2),M4.trans(0,-0.3,0)); Chop.drawHeld(set,[(hr[12]+hl[12])/2,(hr[13]+hl[13])/2,(hr[14]+hl[14])/2]); } }
+      if(H&&Chop.drawHeld){ const gf=AX?Rl/(-Math.PI/2):0, hr=M4.chain(RM,M4.trans(0,-0.27,0),M4.rotX(E),M4.trans(0,-0.3,0),M4.rotX(W),M4.rotX(1.27*gf),M4.rotZ(Math.PI*gf)), hl=M4.chain(LM,M4.trans(0,-0.27,0),M4.rotX(E2),M4.trans(0,-0.3,0)); Chop.drawHeld(set,[(hr[12]+hl[12])/2,(hr[13]+hl[13])/2,(hr[14]+hl[14])/2],hr); } }
     // two-bone leg IK: thigh 0.34, knee to sole 0.38; shortening a leg bends the knee forward
     const ikA=sh=>{ if(sh<=0.001) return [0,0]; const D=Math.max(0.3,0.72-sh);
       const a=Math.acos(clamp((0.1156+D*D-0.1444)/(0.68*D),-1,1)), b=Math.acos(clamp((0.1444+D*D-0.1156)/(0.76*D),-1,1)); return [a,a+b]; };
@@ -1533,6 +1704,14 @@ function huntPlan(a,A,B){ const ex=B[0]-A[0], ez=B[1]-A[1], L=Math.hypot(ex,ez)|
     for(const p of path){ for(const c of rest) if(!more.includes(c)&&farmHit(c,cur[0],cur[1],p[0],p[1])) more.push(c); cur=p; }
     if(!more.length) break; for(const c of more){ use.push(c); rest.splice(rest.indexOf(c),1); } path=farmPlan(a.v,A,B,obs.concat(use)); }
   return path; }
+function huntThreatAt(a){ let b=null, d=1e9; const chk=(x,z)=>{ const q=Math.hypot(x-a.x,z-a.z); if(q<d){ d=q; b=[x,z]; } }; // where the nearest danger is (the same ones the villagers fear)
+  for(const o of Crocs) chk(o.x,o.z); for(const o of Snakes) chk(o.x,o.z); for(const o of Golems) if(o.rise>0.3) chk(o.x,o.z); for(const o of Drakes) if(o.y<groundAt(o.x,o.z)+8) chk(o.x,o.z); return b; }
+function huntFlee(a){ const T=huntThreatAt(a), h=a.rack.house, door=farmDoor(h); a.fleeIn=false;
+  if(!T||(Math.hypot(T[0]-door[0],T[1]-door[1])>12&&Math.hypot(T[0]-door[0],T[1]-door[1])>Math.hypot(a.x-door[0],a.z-door[1]))){ a.fleeIn=true; huntGo(a,'flee',door,2.9); return; } // the cabin is clear of it: get inside
+  let ax=a.x-T[0], az=a.z-T[1]; const l=Math.hypot(ax,az)||1; ax/=l; az/=l; // otherwise run straight away from it, swerving round water
+  for(const off of [0,0.6,-0.6,1.2,-1.2,1.8,-1.8]){ const c=Math.cos(off), s=Math.sin(off), dx=ax*c-az*s, dz=ax*s+az*c, x=a.x+dx*26, z=a.z+dz*26;
+    if(groundAt(x,z)>WATER+0.5&&groundAt((a.x+x)/2,(a.z+z)/2)>WATER+0.3){ huntGo(a,'flee',[x,z],2.9); return; } }
+  huntGo(a,'flee',[a.x+ax*20,a.z+az*20],2.9); }
 function huntUnstick(a,dt){ // walking but getting nowhere (you standing in the way, or a push he can't get past): take the last steps as done, or look for another way
   if(!a.path.length){ a.bd=1e9; a.bt=0; a.bn=0; return; }
   let d=0, cx=a.x, cz=a.z; for(const p of a.path){ d+=Math.hypot(p[0]-cx,p[1]-cz); cx=p[0]; cz=p[1]; }
@@ -1581,7 +1760,7 @@ function updateHunters(dt){
         if(bd<R&&huntSees(a,b)){ huntSpook(b,a.x,a.z,a.t); if(a.state==='aim') a.state='hunt'; if(dp<40) farmSay(a,farmOne(HUNT_LINES.spooked),2.6,true); } }
       if((b.hspook??-99)<a.t-6&&Math.hypot(P.x-b.x,P.z-b.z)<7&&(P.speed>5.2||!P.onGround)){ huntSpook(b,P.x,P.z,a.t); if(a.state==='hunt'||a.state==='aim'){ a.state='hunt'; farmSay(a,farmOne(HUNT_LINES.blame),3,true); } } } // you charging about scares it too
     if((a.dck=(a.dck||0)-dt)<=0){ a.dck=0.5; a.thr=farmThreat(a); }
-    if(a.thr<18&&a.state!=='flee'&&a.state!=='wait'){ a.target=null; farmSay(a,farmOne(HUNT_LINES.danger),3,true); huntGo(a,'flee',huntHome(a),2.9); } // something dangerous about: back to the village
+    if(a.thr<18&&a.state!=='flee'&&a.state!=='hide'&&!(a.state==='wait'&&a.thr>=12)){ a.target=null; farmSay(a,farmOne(HUNT_LINES.danger),3,true); huntFlee(a); } // something dangerous about: into his cabin if the way is clear, otherwise away from it (and away again if it follows)
     if(a.path.length&&a.rg&&a.t-(a.rt||0)>1.5){ a.rt=a.t; a.path=huntPlan(a,[a.x,a.z],a.rg); } // looks ahead again on long walks, for trees and rocks further along
     huntUnstick(a,dt);
     if(a.path.length){ // follow the route
@@ -1649,8 +1828,9 @@ function updateHunters(dt){
     else if(a.state==='toeat'){ a.state='eat'; a.timer=9; const c=a.v.cookA; if(c&&!c.hidden) farmSay(c,farmOne(COOK_LINES.eat),3,true); }
     else if(a.state==='eat'){ const F=a.v.fire; face=F.yaw; sq=0.55; // squats by the fire and eats
       if((a.timer-=dt)<=0){ F.served=Math.max(0,F.served-2); a.eatT=a.t+90; farmSay(a,farmOne(["Ah, that hits the spot.","Best cook in the village."]),3); huntGo(a,'gohome',huntHome(a)); } }
-    else if(a.state==='flee'){ a.state='wait'; a.safe=0; }
-    else if(a.state==='wait'){ face=huntFace(a); a.hy=Math.sin(a.t*0.8)*0.9; a.safe=a.thr>30?a.safe+dt:0; if(a.safe>8){ a.state='home'; a.timer=8; } } // keeps watch until it's gone
+    else if(a.state==='flee'){ a.safe=0; if(a.fleeIn){ const h=a.rack.house; a.state='hide'; a.hidden=true; a.x=h.x; a.z=h.z; } else a.state='wait'; } // indoors: out of sight inside the cabin
+    else if(a.state==='hide'){ a.safe=a.thr>30?a.safe+dt:0; if(a.safe>8){ const d=farmDoor(a.rack.house); a.hidden=false; a.x=d[0]; a.z=d[1]; farmSay(a,farmOne(["All clear. Back to work.","It's gone. Good."]),3); huntGo(a,'gohome',huntHome(a)); } }
+    else if(a.state==='wait'){ face=huntFace(a); a.hy=Math.sin(a.t*0.8)*0.9; a.safe=a.thr>30?a.safe+dt:0; if(a.safe>8) huntGo(a,'gohome',huntHome(a)); } // keeps watch until it's gone, then heads back to his rack
     else if(a.state==='takedown'){ face=huntFace(a); wv=1; a.ht=(a.ht||0)+dt; // unties the dried strips one by one
       if(a.ht>0.8){ a.ht=0; const r=a.rack, i=r.meat.findIndex(t=>a.t-t>160);
         if(i>=0){ r.meat.splice(i,1); a.items.push(1); a.carry=true; }
@@ -2113,14 +2293,366 @@ wildScan=function(){ // young trees as before; the stones come from the world it
 Chop.heldStone=part(g=>{ // the one stone model he carries, whichever loose stone he picked up: a rounded lump about the width of his chest, centred between his hands
   g.blob(0,0,0,0.25,0.19,0.22,[.55,.54,.51],0.3,8); g.blob(0.08,0.07,0.04,0.15,0.11,0.13,[.62,.6,.57],1.1,6); g.blob(-0.09,-0.05,-0.05,0.14,0.1,0.12,[.47,.46,.44],2.2,6); g.blob(0.02,0.12,-0.06,0.08,0.05,0.07,[.4,.5,.3],0.6,5); });
 Chop.drawHeld=(set,mid)=>{ if(!Inv.held&&!Inv.rock) return; set(M4.chain(M4.trans(mid[0],mid[1],mid[2]),M4.rotY(P.yaw))); Chop.heldStone.draw(); };
-function updateStones(dt){ Inv.nearS=Inv.near;
-  for(const o of Wild.peb.values()){ if(!o||o.picked||o.ext==null) continue; const dx=P.x-o.x, dz=P.z-o.z, d=Math.hypot(dx,dz), m=o.ext*0.75+0.3; // you walk round them, not through
-    if(d<m&&d>1e-4){ P.x=o.x+dx/d*m; P.z=o.z+dz/d*m; } } }
+function updateStones(dt){ Inv.nearS=Inv.near; craftUpdate(dt); } // stones you can pick up don't block you: you walk right over them; crafting and tools run after the rock code
+
+// ---------- simple crafting (in the inventory, I): a stone hatchet that fells the big trees too, a campfire and wooden wall sections you set down in front of you ----------
+Inv.axe=0; const Placed=[];
+const RECIPES=[ {id:'axe',name:'Stone Hatchet',wood:20,rock:1,note:'Fells big trees too. Hold it with 2.'},
+  {id:'fire',name:'Campfire',wood:25,rock:0,note:'Set down in front of you.'},
+  {id:'wall',name:'Wooden Wall',wood:40,rock:0,note:'A log wall section, set down in front of you.'} ];
+Object.defineProperty(Chop,'on',{get(){ return Chop.tool==='axe'?Inv.axe>0:Chop.tool==='rock'?Inv.rock>0:false; }, set(v){}, configurable:true}); // what's in his hands: 1 the stone, 2 the hatchet
+Chop.hatchet=part(g=>{ g.box(0,0,0.2,0.04,0.04,0.72,[.55,.4,.24]); g.box(0,0,-0.02,0.05,0.05,0.14,[.3,.2,.12]); // wooden haft and its grip
+  g.blob(0,-0.06,0.5,0.06,0.12,0.09,[.56,.55,.52],0,6); g.box(0,-0.15,0.5,0.03,0.05,0.14,[.68,.67,.64]); g.box(0,0.01,0.5,0.07,0.04,0.11,[.45,.33,.2]); }); // knapped stone head lashed on
+Chop.placed={ fire:part(g=>{ for(let i=0;i<9;i++){ const a=i/9*6.283; g.blob(Math.cos(a)*0.45,0.07,Math.sin(a)*0.45,0.12,0.09,0.11,jitter([.52,.5,.47],(i*0.37)%1,.12),a,6); }
+    g.blob(0,0.02,0,0.38,0.04,0.38,[.12,.1,.09],0,8); for(const a of [0.3,1.4,2.5]) g.box(0,0.08,0,0.56,0.08,0.08,jitter([.45,.32,.2],a/3,.15),a); }),
+  wall:part(g=>{ for(let i=0;i<5;i++) g.box(0,0.18+i*0.3,0,3.0,0.28,0.26,jitter([.5,.36,.22],i/5,.12)); for(const x of [-1.45,1.45,0]) g.box(x,0.85,0,0.16,1.7,0.32,[.38,.27,.17]); }) };
+function craftDo(id){ const r=RECIPES.find(q=>q.id===id); if(!r||Inv.wood<r.wood||Inv.rock<r.rock) return;
+  Inv.wood-=r.wood; Inv.rock-=r.rock; if(!Inv.rock&&Chop.tool==='rock') Chop.tool=null;
+  if(id==='axe'){ Inv.axe++; Chop.tool='axe'; rockSay('Crafted a Stone Hatchet'); }
+  else { const x=P.x+Math.sin(P.yaw)*2.2, z=P.z+Math.cos(P.yaw)*2.2; Placed.push({kind:id,x,z,y:groundAt(x,z),yaw:id==='wall'?P.yaw+Math.PI/2:P.yaw,seed:SEED}); rockSay(id==='fire'?'Campfire built':'Wall built'); }
+  if(typeof SFX!=='undefined'){ SFX.pickup(); SFX.hitSmall(); } invDraw(); }
+invDraw=function(){ const slot=(icon,name,n,hold)=>`<div style="width:78px;height:78px;background:rgba(255,255,255,.06);border:2px solid ${hold?'#d6b25e':'#5a4630'};border-radius:4px;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center">${icon}<div style="font-size:11px;margin-top:4px;opacity:.85">${name}</div>${n>1?`<div style="position:absolute;right:5px;bottom:3px;font-size:12px">\u00d7${n}</div>`:''}</div>`;
+  const rockI='<div style="width:28px;height:20px;background:radial-gradient(circle at 35% 30%,#a8a49c,#6e6b66);border-radius:45% 55% 50% 40%"></div>', woodI='<div style="display:flex;gap:2px"><div style="width:9px;height:28px;background:#8a5f36;border-radius:2px"></div><div style="width:9px;height:28px;background:#9b6c3e;border-radius:2px"></div><div style="width:9px;height:28px;background:#7c5430;border-radius:2px"></div></div>';
+  const axeI='<div style="position:relative;width:30px;height:30px"><div style="position:absolute;left:13px;top:4px;width:5px;height:26px;background:#8a5f36;border-radius:2px;transform:rotate(25deg)"></div><div style="position:absolute;left:14px;top:2px;width:14px;height:10px;background:#8f8c86;border-radius:3px 8px 8px 3px;transform:rotate(25deg)"></div></div>';
+  const items=[]; if(Inv.rock) items.push(slot(rockI,'Rock [1]',Inv.rock,Chop.tool==='rock')); if(Inv.axe) items.push(slot(axeI,'Hatchet [2]',Inv.axe,Chop.tool==='axe')); if(Inv.wood) items.push(slot(woodI,'Wood',Inv.wood,false));
+  while(items.length<8) items.push(slot('','',0,false));
+  const rec=RECIPES.map(r=>{ const ok=Inv.wood>=r.wood&&Inv.rock>=r.rock, cost=r.wood+' wood'+(r.rock?' + '+r.rock+' stone':'');
+    return `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><button data-craft="${r.id}" ${ok?'':'disabled'} style="font:600 13px system-ui,sans-serif;padding:5px 10px;border-radius:4px;border:2px solid ${ok?'#d6b25e':'#5a4630'};background:${ok?'#6b5230':'#3a2e20'};color:${ok?'#fff3d6':'#9a8a70'};cursor:${ok?'pointer':'default'};min-width:120px">${r.name}</button><span style="font-size:12px;opacity:.85">${cost}<br><span style="opacity:.7">${r.note}</span></span></div>`; }).join('');
+  const html=`<div style="display:flex;justify-content:space-between;margin-bottom:10px"><span style="font-size:16px">Inventory</span><span style="opacity:.6;font-size:12px">I to close</span></div><div style="display:grid;grid-template-columns:repeat(4,78px);gap:6px">${items.join('')}</div><div style="margin-top:12px;font-size:15px">Crafting</div>${rec}<div style="margin-top:10px;font-size:12px;opacity:.75;line-height:1.5">E pick up \u00b7 1 stone \u00b7 2 hatchet \u00b7 Click or F swing<br>A stone only fells young trees; the hatchet fells any tree.</div>`;
+  if(invEl.innerHTML!==html) invEl.innerHTML=html; };
+invEl.addEventListener('click',e=>{ const b=e.target.closest&&e.target.closest('[data-craft]'); if(b&&!b.disabled) craftDo(b.dataset.craft); });
+addEventListener('keydown',e=>{ if(e.repeat) return;
+  if(e.code==='Digit1'){ Chop.tool=Chop.tool==='rock'?null:(Inv.rock>0?'rock':Chop.tool); Chop.k=-1; }
+  if(e.code==='Digit2'){ Chop.tool=Chop.tool==='axe'?null:(Inv.axe>0?'axe':Chop.tool); Chop.k=-1; }
+  if(e.code==='KeyI'&&Inv.open&&document.exitPointerLock) document.exitPointerLock(); }); // frees the mouse so you can click Craft
+Chop.drawHeld=(set,mid,hr)=>{ if(Chop.tool==='axe'){ if(hr){ set(hr); Chop.hatchet.draw(); } return; } // the hatchet in his grip
+  if(!Inv.rock) return; set(M4.chain(M4.trans(mid[0],mid[1],mid[2]),M4.rotY(P.yaw))); Chop.heldStone.draw(); };
+{ const prev=rockImpact; rockImpact=function(){ if(Chop.tool!=='axe') return prev(); const T=Chop.tgt; if(!T) return; const o=T.o; if(Math.hypot(o.x-P.x,o.z-P.z)>2.6) return; // the hatchet bites deeper, and into big trees too
+  const pa=Math.atan2(P.x-o.x,P.z-o.z), by=(o.y??groundAt(o.x,o.z))+1.0, S=typeof SFX!=='undefined'?SFX:null;
+  if(T.kind==='treant'){ o.state='annoyed'; o.timer=4; o.foe=P; o.shy=20; o.dis=0.6; return; }
+  if(T.kind==='sap'){ if(!o.hp) o.hp=3+Math.round(o.s*2); o.hp-=3; o.sh=1; Inv.wood+=5; rockSay('+5 wood'); S&&S.hitSmall(o.x,o.z);
+    for(let i=0;i<6;i++) dirt(o.x+Math.sin(pa)*0.12,by,o.z+Math.cos(pa)*0.12,Math.sin(pa)*1.6+(Math.random()-0.5)*1.5,1+Math.random()*1.5,Math.cos(pa)*1.6+(Math.random()-0.5)*1.5);
+    if(o.hp<=0){ Wild.sap.set(o.key,null); Wild.gone.add(o.key); Wild.stumps.push({x:o.x,y:o.y,z:o.z,r:0.11*o.s,kind:o.kind}); Wild.fall.push({o,yaw:Math.atan2(o.x-P.x,o.z-P.z),ang:0.03,av:0.3,st:0,t:0,sink:0}); Chop.tgt=null; } return; }
+  const t=chopInfo(o), hr=chopR(o); t.hp--; Inv.wood+=10; rockSay('+10 wood'); S&&S.hitBig(o.x,o.z); S&&S.hitSmall(o.x,o.z); // a big tree: about ten swings
+  for(let i=0;i<9;i++) dirt(o.x+Math.sin(pa)*hr,by+0.15,o.z+Math.cos(pa)*hr,Math.sin(pa)*2+(Math.random()-0.5)*2,1+Math.random()*2,Math.cos(pa)*2+(Math.random()-0.5)*2);
+  if(t.hp<=0){ chopFell(o); S&&S.creak(o.x,o.z); } }; }
+function craftUpdate(dt){
+  if(Chop.tool===undefined&&Inv.rock>0) Chop.tool='rock'; // the first stone goes straight into his hands
+  if(Chop.tool==='rock'&&!Inv.rock) Chop.tool=Inv.axe?'axe':null;
+  for(let i=Chop.fall.length-1;i>=0;i--){ const f=Chop.fall[i]; // big trees toppling: tips slowly, crashes down, lies a while, sinks away
+    if(f.st===0){ f.av+=dt*(0.6+3.4*Math.sin(f.ang)); f.ang+=f.av*dt;
+      if(f.ang>=1.5){ f.ang=1.5; if(f.av>0.7){ if(f.av>1.5){ for(let j=0;j<24;j++){ const q=0.5+Math.random()*f.L; dirt(f.x+Math.sin(f.yaw)*q,f.y+0.3,f.z+Math.cos(f.yaw)*q,(Math.random()-0.5)*2,1+Math.random()*1.5,(Math.random()-0.5)*2); }
+          Inv.wood+=30; rockSay('+30 wood'); if(typeof SFX!=='undefined') SFX.crash(f.x+Math.sin(f.yaw)*3,f.z+Math.cos(f.yaw)*3); } f.av=-f.av*0.22; } else { f.st=1; f.t=0; } } }
+    else { f.t+=dt; if(f.t>5) f.sink+=dt*0.6; if(f.sink>2.6){ f.mesh.dispose?.(); Chop.fall.splice(i,1); } } }
+  for(let i=Placed.length-1;i>=0;i--){ const o=Placed[i]; if(o.seed!==SEED){ Placed.splice(i,1); continue; } // built things block you
+    const dx=P.x-o.x, dz=P.z-o.z;
+    if(o.kind==='fire'){ const d=Math.hypot(dx,dz); if(d<0.85&&d>1e-4){ P.x=o.x+dx/d*0.85; P.z=o.z+dz/d*0.85; } if(d<14&&typeof SFX!=='undefined'&&Math.random()<dt*6) SFX.crackle(o.x,o.z,0.7); }
+    else { const c=Math.cos(o.yaw), s=Math.sin(o.yaw), lx=dx*c-dz*s, lz=dx*s+dz*c, hx=1.5+0.35, hz=0.16+0.35;
+      if(Math.abs(lx)<hx&&Math.abs(lz)<hz){ let px=lx, pz=lz; if(hx-Math.abs(lx)<hz-Math.abs(lz)) px=(lx<0?-1:1)*hx; else pz=(lz<0?-1:1)*hz; P.x=o.x+px*c+pz*s; P.z=o.z-px*s+pz*c; } } }
+  const T=Chop.k<0?rockFind():null, near=Inv.near, held=Chop.tool==='axe'?'Stone Hatchet (in hand)':Chop.tool==='rock'?'Rock \u00d7'+Inv.rock+' (in hand)':Inv.rock||Inv.axe?'Hands empty':'No tools';
+  const hint=near?'E: pick up rock':!Inv.rock&&!Inv.axe?'Find a small rock on the ground':!Chop.on?(Inv.axe?'2: take out the hatchet':'1: take out the rock'):T&&T.kind==='sap'?'Click / F: hit the tree':T&&T.kind==='big'?(Chop.tool==='axe'?'Click / F: chop the tree':'Too big for a rock'):'';
+  const txt=(Inv.msgT>0?Inv.msg+'\n':'')+held+'   Wood: '+Inv.wood+(hint?'\n'+hint:'')+'\nI: inventory & crafting';
+  if(chopHud.textContent!==txt) chopHud.textContent=txt; }
+function drawCraft(uM,near){ const set=m=>gl.uniformMatrix4fv(uM||shader.u.uModel,false,m), main=!uM||uM===shader.u.uModel, R=near||90;
+  for(const s of Chop.stumps){ if(Math.hypot(s.x-P.x,s.z-P.z)>R) continue; set(M4.chain(M4.trans(s.x,s.y-0.05,s.z),M4.scale(s.r,1,s.r))); Chop.stump.draw(); } // stumps of the big trees
+  for(const f of Chop.fall){ set(M4.chain(M4.trans(f.x,f.y-f.sink,f.z),M4.rotY(f.yaw),M4.rotX(f.ang),M4.rotY(-f.yaw))); f.mesh.draw(); }
+  for(const o of Placed){ if(o.seed!==SEED||Math.hypot(o.x-P.x,o.z-P.z)>R) continue; set(M4.chain(M4.trans(o.x,o.y-0.04,o.z),M4.rotY(o.yaw))); Chop.placed[o.kind].draw();
+    if(o.kind==='fire'&&main&&typeof CookNpc!=='undefined'){ const u=shader.u, t=performance.now()/1000, fl=0.85+0.12*Math.sin(t*13+o.x)+0.08*Math.sin(t*7.3); gl.uniform1f(u.uEmit,1); // flames
+      set(M4.chain(M4.trans(o.x,o.y+0.06,o.z),M4.rotY(t*0.7),M4.scale(0.6,0.6*fl,0.6))); CookNpc.flame.draw(); gl.uniform1f(u.uEmit,0); } } }
+{ const dh=drawHunters; drawHunters=function(uM,near){ dh(uM,near); drawCraft(uM,near); }; } // drawn with the villagers
+
+// ---------- Minecraft-style inventory: 9 hotbar slots (keys 1-9 pick what's in your hand) and 27 storage slots (I). Items stack; click to pick a stack up, click another slot to drop, swap or merge it (right-click: half / one) ----------
+const ITEMS={ rock:{name:'Rock',max:10}, wood:{name:'Wood',max:100}, axe:{name:'Stone Hatchet',max:1}, fire:{name:'Campfire',max:5}, wall:{name:'Wooden Wall',max:10} };
+Inv.slots=new Array(36).fill(null); Inv.sel=0; Inv.cur=null; // 0-8: hotbar, 9-35: storage; cur: the stack on the mouse
+function invCount(id){ let n=0; for(const s of Inv.slots) if(s&&s.id===id) n+=s.n; if(Inv.cur&&Inv.cur.id===id) n+=Inv.cur.n; return n; }
+function invRoom(id){ let r=0; for(const s of Inv.slots) r+=!s?ITEMS[id].max:s.id===id?ITEMS[id].max-s.n:0; return r; } // how many more would fit
+function invAdd(id,n){ const M=ITEMS[id].max; // fills matching stacks first, then empty slots, hotbar before storage
+  for(const s of Inv.slots) if(n>0&&s&&s.id===id&&s.n<M){ const k=Math.min(n,M-s.n); s.n+=k; n-=k; }
+  for(let i=0;i<36&&n>0;i++) if(!Inv.slots[i]){ const k=Math.min(n,M); Inv.slots[i]={id,n:k}; n-=k; }
+  if(n>0) rockSay('Inventory full'); return n; }
+function invTake(id,n){ for(let i=35;i>=0&&n>0;i--){ const s=Inv.slots[i]; if(s&&s.id===id){ const k=Math.min(n,s.n); s.n-=k; n-=k; if(!s.n) Inv.slots[i]=null; } } if(n>0&&Inv.cur&&Inv.cur.id===id){ const k=Math.min(n,Inv.cur.n); Inv.cur.n-=k; n-=k; if(!Inv.cur.n) Inv.cur=null; } }
+for(const id of ['rock','wood','axe']) Object.defineProperty(Inv,id,{configurable:true, get(){ return invCount(id); }, set(v){ const d=v-invCount(id); if(d>0) invAdd(id,d); else if(d<0) invTake(id,-d); }}); // the older code just adds and spends counts; these keep it in the slots
+const invHeld=()=>{ const s=Inv.slots[Inv.sel]; return s?s.id:null; };
+Object.defineProperty(Chop,'tool',{configurable:true, get(){ const h=invHeld(); return h==='rock'||h==='axe'?h:null; }, set(v){}});
+Object.defineProperty(Chop,'on',{configurable:true, get(){ return !!Chop.tool; }, set(v){}});
+function invIcon(id,big){ const k=big?1:0.8, w=v=>Math.round(v*k)+'px';
+  if(id==='rock') return `<div style="width:${w(28)};height:${w(20)};background:radial-gradient(circle at 35% 30%,#a8a49c,#6e6b66);border-radius:45% 55% 50% 40%"></div>`;
+  if(id==='wood') return `<div style="display:flex;gap:2px">${['#8a5f36','#9b6c3e','#7c5430'].map(c=>`<div style="width:${w(8)};height:${w(26)};background:${c};border-radius:2px"></div>`).join('')}</div>`;
+  if(id==='axe') return `<div style="position:relative;width:${w(30)};height:${w(30)}"><div style="position:absolute;left:45%;top:12%;width:16%;height:86%;background:#8a5f36;border-radius:2px;transform:rotate(25deg)"></div><div style="position:absolute;left:46%;top:4%;width:46%;height:32%;background:#8f8c86;border-radius:3px 8px 8px 3px;transform:rotate(25deg)"></div></div>`;
+  if(id==='fire') return `<div style="position:relative;width:${w(30)};height:${w(28)}"><div style="position:absolute;left:20%;top:8%;width:60%;height:62%;background:radial-gradient(circle at 50% 70%,#ffe28a,#ff8a2a 55%,transparent 72%)"></div><div style="position:absolute;left:5%;bottom:0;width:90%;height:24%;background:#6e4a2a;border-radius:3px"></div></div>`;
+  if(id==='wall') return `<div style="display:flex;flex-direction:column;gap:2px">${[0,1,2].map(()=>`<div style="width:${w(30)};height:${w(7)};background:#86603a;border-radius:2px"></div>`).join('')}</div>`;
+  return ''; }
+function invSlotHTML(i,s,sel,size,hot){ return `<div data-slot="${i}" style="width:${size}px;height:${size}px;box-sizing:border-box;background:${hot&&!sel?'rgba(214,178,94,.14)':`rgba(255,255,255,${sel?.14:.06})`};border:2px solid ${sel?'#f1cf6e':hot?'#b8913f':'#5a4630'};border-radius:4px;position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer">${s?invIcon(s.id,size>60):''}${s&&s.n>1?`<div style="position:absolute;right:4px;bottom:2px;font-size:12px;text-shadow:0 1px 2px #000">${s.n}</div>`:''}<div style="position:absolute;left:4px;top:1px;font-size:10px;opacity:.45">${i<9?i+1:''}</div></div>`; }
+// the hotbar along the bottom of the screen
+const hotEl=document.createElement('div'); hotEl.style.cssText='position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:4px;padding:5px;background:rgba(24,18,10,.72);border:2px solid #6b5536;border-radius:6px;z-index:5;pointer-events:none;color:#f3e3c0;font:600 13px system-ui,sans-serif';
+document.body.appendChild(hotEl);
+const curEl=document.createElement('div'); curEl.style.cssText='position:fixed;z-index:7;pointer-events:none;display:none;color:#f3e3c0;font:600 13px system-ui,sans-serif'; document.body.appendChild(curEl); // the stack carried on the mouse
+addEventListener('mousemove',e=>{ curEl.style.left=(e.clientX-24)+'px'; curEl.style.top=(e.clientY-24)+'px'; });
+invEl.style.width='max-content'; invEl.style.maxWidth='96vw'; invEl.style.minWidth='0'; // sized to its contents, so the slots and the crafting list sit side by side instead of on top of each other
+RECIPES[0].note='Fells any tree, big ones too.'; RECIPES[1].note='Hold it and click to set it down.'; RECIPES[2].note='Hold it and click to set it down.';
+function drawPreview(uM){ if((uM&&uM!==shader.u.uModel)||Inv.open) return; const h=invHeld(); if(h!=='fire'&&h!=='wall') return; // a see-through, softly glowing copy where the held campfire or wall would go
+  const {x,z,y,yaw}=placeSpot(h), u=shader.u, t=performance.now()/1000;
+  const wasB=gl.isEnabled(gl.BLEND), bs=gl.getParameter(gl.BLEND_SRC_RGB), bd=gl.getParameter(gl.BLEND_DST_RGB);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.uniform1f(u.uAlpha,0.45+0.1*Math.sin(t*4)); gl.uniform1f(u.uEmit,0.35);
+  gl.uniformMatrix4fv(u.uModel,false,M4.chain(M4.trans(x,y-0.04,z),M4.rotY(yaw))); Chop.placed[h].draw();
+  gl.uniform1f(u.uEmit,0); gl.uniform1f(u.uAlpha,1); gl.depthMask(true); gl.blendFunc(bs,bd); if(!wasB) gl.disable(gl.BLEND); }
+{ const dh=drawHunters; drawHunters=function(uM,near){ dh(uM,near); drawPreview(uM); }; } // drawn with the villagers
+Inv.pd=3; Inv.pr=0; // placing: distance out from the player along the camera's view, and extra turn
+function placeSpot(h){ const a=Cam.yaw, x=P.x+Math.sin(a)*Inv.pd, z=P.z+Math.cos(a)*Inv.pd; return {x,z,y:groundAt(x,z),yaw:(h==='wall'?a+Math.PI/2:a)+Inv.pr}; } // pivots round the player, always in the middle of the view
+const placing=()=>{ const h=invHeld(); return !Inv.open&&(h==='fire'||h==='wall'||h==='plan'); };
+addEventListener('wheel',e=>{ if(e.target!==canvas||!placing()) return; e.preventDefault(); e.stopPropagation(); Inv.pd=clamp(Inv.pd-Math.sign(e.deltaY)*0.5,1.5,8); },{capture:true,passive:false}); // wheel moves the preview nearer or further instead of zooming
+addEventListener('keydown',e=>{ if(e.code==='KeyQ'&&placing()) Inv.pr=(Inv.pr+(e.shiftKey?-1:1)*Math.PI/8)%(Math.PI*2); }); // Q turns it, Shift+Q the other way
+const recOk=r=>Inv.wood>=r.wood&&Inv.rock>=r.rock&&invRoom(r.id)>=1;
+invDraw=function(){ const sl=Inv.slots, store=[], bar=[];
+  for(let i=9;i<36;i++) store.push(invSlotHTML(i,sl[i],false,54)); for(let i=0;i<9;i++) bar.push(invSlotHTML(i,sl[i],i===Inv.sel,54,true));
+  const rec=RECIPES.map(r=>{ const ok=recOk(r), full=invRoom(r.id)<1, cost=r.wood+' wood'+(r.rock?' + '+r.rock+' stone':'');
+    return `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><button data-craft="${r.id}" ${ok?'':'disabled'} style="display:flex;align-items:center;gap:6px;font:600 13px system-ui,sans-serif;padding:4px 8px;border-radius:4px;border:2px solid ${ok?'#d6b25e':'#5a4630'};background:${ok?'#6b5230':'#3a2e20'};color:${ok?'#fff3d6':'#9a8a70'};cursor:${ok?'pointer':'default'};min-width:150px">${invIcon(r.id,false)}${r.name}</button><span style="font-size:12px;opacity:.85">${cost}<br><span style="opacity:.7">${full?'No room in the inventory':r.note}</span></span></div>`; }).join('');
+  const html=`<div style="display:flex;gap:18px"><div><div style="display:flex;justify-content:space-between;margin-bottom:8px"><span style="font-size:16px">Inventory</span><span style="opacity:.6;font-size:12px">I to close</span></div>
+    <div style="display:grid;grid-template-columns:repeat(9,54px);gap:4px">${store.join('')}</div>
+    <div style="margin-top:10px"><div style="font-size:11px;opacity:.75;margin:0 0 4px">Hotbar \u00b7 keys 1\u20139 put it in your hand</div><div style="display:grid;grid-template-columns:repeat(9,54px);gap:4px">${bar.join('')}</div></div>
+    <div style="margin-top:8px;font-size:12px;opacity:.7;line-height:1.5">Click a stack to pick it up, click a slot to put it down (swaps or stacks). Right-click: take half / put one.</div></div>
+    <div style="min-width:250px"><div style="font-size:16px;margin-bottom:4px">Crafting</div>${rec}</div></div>`;
+  if(invEl._h!==html){ invEl._h=html; invEl.innerHTML=html; } // rebuilt only when something changes, so a click on a button isn't lost to a rebuild
+  const c=Inv.cur, ch=c?`<div style="width:48px;height:48px;display:flex;align-items:center;justify-content:center;position:relative">${invIcon(c.id,true)}${c.n>1?`<div style="position:absolute;right:2px;bottom:0;text-shadow:0 1px 2px #000">${c.n}</div>`:''}</div>`:'';
+  if(curEl._h!==ch){ curEl._h=ch; curEl.innerHTML=ch; } curEl.style.display=c&&Inv.open?'block':'none'; };
+function hotDraw(){ let h=''; for(let i=0;i<9;i++) h+=invSlotHTML(i,Inv.slots[i],i===Inv.sel,48); if(hotEl._h!==h){ hotEl._h=h; hotEl.innerHTML=h; } hotEl.style.display=Inv.open?'none':'flex'; }
+craftDo=function(id){ const r=RECIPES.find(q=>q.id===id); if(!r) return; if(invRoom(id)<1){ rockSay('Inventory full'); return; } if(Inv.wood<r.wood||Inv.rock<r.rock) return;
+  invTake('wood',r.wood); if(r.rock) invTake('rock',r.rock); invAdd(id,1); rockSay('Crafted: '+ITEMS[id].name); if(typeof SFX!=='undefined'){ SFX.pickup(); SFX.hitSmall(); } invDraw(); };
+function invClick(i,right){ const sl=Inv.slots, s=sl[i], c=Inv.cur;
+  if(!c){ if(!s) return; if(right&&s.n>1){ const k=Math.ceil(s.n/2); Inv.cur={id:s.id,n:k}; s.n-=k; } else { Inv.cur=s; sl[i]=null; } }
+  else if(!s){ if(right){ sl[i]={id:c.id,n:1}; c.n--; if(!c.n) Inv.cur=null; } else { sl[i]=c; Inv.cur=null; } }
+  else if(s.id===c.id){ const M=ITEMS[s.id].max, k=Math.min(right?1:c.n,M-s.n); s.n+=k; c.n-=k; if(!c.n) Inv.cur=null; }
+  else if(!right){ sl[i]=c; Inv.cur=s; } // different things: swap
+  if(typeof SFX!=='undefined') SFX.ui(true); invDraw(); }
+invEl.addEventListener('mousedown',e=>{ const t=e.target.closest&&e.target.closest('[data-slot]'); if(!t) return; e.preventDefault(); e.stopPropagation(); invClick(+t.dataset.slot,e.button===2); });
+invEl.addEventListener('contextmenu',e=>e.preventDefault());
+addEventListener('keydown',e=>{ if(e.repeat) return; const m=/^Digit([1-9])$/.exec(e.code); if(m){ Inv.sel=+m[1]-1; Chop.k=-1; }
+  if(e.code==='KeyI'&&!Inv.open&&Inv.cur){ const c=Inv.cur; Inv.cur=null; invAdd(c.id,c.n); curEl.style.display='none'; } }); // closing with a stack on the mouse puts it back
+let invPlaceWas=false;
+craftUpdate=function(dt){
+  const h=invHeld(), want=!!(Chop.want||Chop.mouse);
+  if(want&&!invPlaceWas&&!Inv.open&&(h==='fire'||h==='wall')){ const {x,z,y,yaw}=placeSpot(h); // set the held campfire or wall down in front of you
+    Placed.push({kind:h,x,z,y,yaw,seed:SEED}); const s=Inv.slots[Inv.sel]; s.n--; if(!s.n) Inv.slots[Inv.sel]=null;
+    rockSay(h==='fire'?'Campfire built':'Wall built'); if(typeof SFX!=='undefined') SFX.hitSmall(x,z); }
+  invPlaceWas=want;
+  if(Inv.near&&invRoom('rock')<1){ Inv.near=null; Inv.nearS=null; Inv.fullNear=true; } else Inv.fullNear=false; // no room: you can't pick the stone up
+  for(let i=Chop.fall.length-1;i>=0;i--){ const f=Chop.fall[i]; // big trees toppling: tips slowly, crashes down, lies a while, sinks away
+    if(f.st===0){ f.av+=dt*(0.6+3.4*Math.sin(f.ang)); f.ang+=f.av*dt;
+      if(f.ang>=1.5){ f.ang=1.5; if(f.av>0.7){ if(f.av>1.5){ for(let j=0;j<24;j++){ const q=0.5+Math.random()*f.L; dirt(f.x+Math.sin(f.yaw)*q,f.y+0.3,f.z+Math.cos(f.yaw)*q,(Math.random()-0.5)*2,1+Math.random()*1.5,(Math.random()-0.5)*2); }
+          Inv.wood+=30; rockSay('+30 wood'); if(typeof SFX!=='undefined') SFX.crash(f.x+Math.sin(f.yaw)*3,f.z+Math.cos(f.yaw)*3); } f.av=-f.av*0.22; } else { f.st=1; f.t=0; } } }
+    else { f.t+=dt; if(f.t>5) f.sink+=dt*0.6; if(f.sink>2.6){ f.mesh.dispose?.(); Chop.fall.splice(i,1); } } }
+  for(let i=Placed.length-1;i>=0;i--){ const o=Placed[i]; if(o.seed!==SEED){ Placed.splice(i,1); continue; } // walls block you; you can walk through a campfire
+    const dx=P.x-o.x, dz=P.z-o.z;
+    if(o.kind==='fire'){ const d=Math.hypot(dx,dz); if(d<14&&typeof SFX!=='undefined'&&Math.random()<dt*6) SFX.crackle(o.x,o.z,0.7); }
+    else { const c=Math.cos(o.yaw), s=Math.sin(o.yaw), lx=dx*c-dz*s, lz=dx*s+dz*c, hx=1.5+0.35, hz=0.16+0.35;
+      if(Math.abs(lx)<hx&&Math.abs(lz)<hz){ let px=lx, pz=lz; if(hx-Math.abs(lx)<hz-Math.abs(lz)) px=(lx<0?-1:1)*hx; else pz=(lz<0?-1:1)*hz; P.x=o.x+px*c+pz*s; P.z=o.z-px*s+pz*c; } } }
+  const T=Chop.k<0&&Chop.on?rockFind():null;
+  const hint=Inv.near?'E: pick up rock':Inv.fullNear?'Inventory full':h==='fire'||h==='wall'?'Click / F: set it down\nWheel: distance \u00b7 Q / Shift+Q: rotate':!invCount('rock')&&!invCount('axe')?'Find a small rock on the ground':T&&T.kind==='sap'?'Click / F: hit the tree':T&&T.kind==='big'?(h==='axe'?'Click / F: chop the tree':'Too big for a rock'):'';
+  const txt=(Inv.msgT>0?Inv.msg:'')+(hint?(Inv.msgT>0?'\n':'')+hint:'')+((Inv.msgT>0||hint)?'\n':'')+'I: inventory & crafting';
+  if(chopHud.textContent!==txt) chopHud.textContent=txt; chopHud.style.bottom='86px'; // sits above the hotbar
+  hotDraw(); if(Inv.open) invDraw(); else curEl.style.display='none'; };
 function drawStones(uM,near){ const set=m=>gl.uniformMatrix4fv(uM||shader.u.uModel,false,m), R=near||90;
   for(const o of Wild.peb.values()){ if(!o||o.picked||Math.abs(o.x-P.x)>R||Math.abs(o.z-P.z)>R) continue; set(M4.trans(o.x,o.y,o.z)); stoneMesh(o).draw(); } }
 addEventListener('keydown',e=>{ if(e.repeat||e.code!=='KeyE') return; const o=Inv.nearS; // runs after the rock code has counted it
-  if(o&&Wild.peb.get(o.key)===null){ Inv.held=o; Wild.peb.set(o.key,{picked:1,seed:SEED}); rockSay('Picked up a stone'); } });
+  if(o&&Wild.peb.get(o.key)===null){ Inv.held=o; Wild.peb.set(o.key,{picked:1,seed:SEED}); rockSay('Picked up a stone');
+    if(o.col){ const c=World.chunks.get(World.key(o.cx,o.cz)); if(c){ const i=c.trees.indexOf(o.col); if(i>=0) c.trees.splice(i,1); } World.tn.clear(); } } }); // nothing left to stand on once it's in your bag
 { const uh=updateHunters, dh=drawHunters; updateHunters=function(dt){ uh(dt); updateRock(dt); updateStones(dt); }; drawHunters=function(uM,near){ dh(uM,near); drawRock(uM,near); drawStones(uM,near); }; } // runs and draws alongside the villagers
+
+// ---------- building, Rust style: craft a Building Plan and a Hammer. With the plan, right-click picks a piece (foundation, wall, doorway, floor) and click places it: pieces snap together on a 3 m grid, green where it fits, red where it doesn't. Everything goes up as twig; hit a piece with the hammer to upgrade it to wood, then stone (right-click with the hammer takes it down) ----------
+Object.assign(ITEMS,{ plan:{name:'Building Plan',max:1}, hammer:{name:'Hammer',max:1} });
+RECIPES.splice(RECIPES.findIndex(r=>r.id==='wall'),1,{id:'plan',name:'Building Plan',wood:10,rock:0,note:'Place foundations, walls, doorways, floors.'},{id:'hammer',name:'Hammer',wood:20,rock:0,note:'Upgrade twig to wood to stone.'});
+const BUILD={ pieces:[], sel:0, types:['found','wall','door','floor'], names:{found:'Foundation',wall:'Wall',door:'Doorway',floor:'Floor'},
+  cost:{found:30,wall:20,door:20,floor:15}, up:[{found:60,wall:50,door:40,floor:30},{found:5,wall:4,door:3,floor:2}], tierName:['Twig','Wood','Stone'], prev:null, colT:0 }; // up[0]: wood to make it wood; up[1]: stones to make it stone
+const BT=[{a:[.62,.48,.3],b:[.5,.38,.22]},{a:[.62,.45,.27],b:[.5,.35,.2]},{a:[.6,.59,.56],b:[.48,.47,.45]}];
+function bPiece(type,tier,col){ return part(g=>{ const C=col||BT[tier].a, D=col||BT[tier].b, J=(c,k)=>col?c:jitter(c,k,.1);
+  if(type==='found'){ if(tier===0&&!col){ for(const x of [-1.42,1.42]) for(const z of [-1.42,1.42]) g.box(x,-1.6,z,0.16,3.2,0.16,D); // twig: a frame of poles and sticks
+        for(const s of [-1,1]){ g.box(0,-0.08,s*1.43,2.98,0.14,0.14,C); g.box(s*1.43,-0.09,0,0.14,0.14,2.98,C); g.box(0,-0.9,s*1.44,2.98,0.1,0.1,D); g.box(s*1.44,-0.91,0,0.1,0.1,2.98,D); } // poles stay inside the 3 m square and cross at different heights, so neighbours and corners never share a surface
+        for(let i=-2;i<=2;i++) g.box(i*0.6,-0.04,0,0.1,0.08,2.9,J(C,(i+2)/5)); }
+      else { g.box(0,-1.61,0,2.98,3.18,2.98,D); g.box(0,-0.06,0,3.0,0.12,3.0,C); if(!col&&tier===1) for(let i=-2;i<=2;i++) g.box(i*0.6,0.012,0,0.04,0.012,2.95,[.4,.28,.16]); // wood: plank deck
+        if(!col&&tier===2){ for(let i=0;i<3;i++) for(const [sx,sz] of [[0,1],[0,-1],[1,0],[-1,0]]) g.box(sx*1.497,-0.5-i*0.8,sz*1.497,sx?0.014:2.98,0.04,sz?0.014:2.98,[.4,.39,.37]); for(const v of [-0.75,0.75]){ g.box(v,0.006,0,0.03,0.012,2.95,[.48,.47,.45]); g.box(0,0.006,v,2.95,0.012,0.03,[.48,.47,.45]); } } } }
+  else if(type==='floor'){ if(tier===0&&!col){ for(const s of [-1,1]){ g.box(0,-0.05,s*1.43,2.98,0.14,0.14,C); g.box(s*1.43,-0.06,0,0.14,0.14,2.98,C); } for(let i=-2;i<=2;i++) g.box(i*0.6,-0.02,0,0.1,0.1,2.9,J(D,(i+2)/5)); }
+      else { g.box(0,-0.07,0,3.0,0.18,3.0,C); if(!col&&tier===1) for(let i=-2;i<=2;i++) for(const y of [0.032,-0.166]) g.box(i*0.6,y,0,0.04,0.012,2.95,[.4,.28,.16]); if(!col&&tier===2) for(const y of [0.026,-0.166]) for(const v of [-0.75,0.75]){ g.box(v,y,0,0.03,0.012,2.95,[.48,.47,.45]); g.box(0,y,v,2.95,0.012,0.03,[.48,.47,.45]); } } }
+  else { const door=type==='door', seg=(x0,x1,y0,y1)=>{ const w=x1-x0, h=y1-y0; // a wall panel, or a doorway (the same panel with an opening)
+      if(tier===0&&!col){ for(const x of [x0+0.06,x1-0.06]) g.box(x,y0+h/2,0,0.1,h,0.12,D); for(const y of [y0+0.06,y1-0.06]) g.box((x0+x1)/2,y,0,w,0.1,0.12,C);
+        const L=Math.hypot(w,h), a=Math.atan2(h,w); limb(g,[x0,y0,0],[x1,y1,0],0.04,0.04,C); limb(g,[x0,y1,0],[x1,y0,0],0.04,0.04,C); }
+      else { g.box((x0+x1)/2,y0+h/2,0,w,h,0.2,C); for(const zz of [0.11,-0.11]){ if(!col&&tier===1) for(let x=x0+0.3;x<x1-0.1;x+=0.3) g.box(x,y0+h/2-0.005,zz,0.02,h-0.02,0.014,D); if(!col&&tier===2) for(let y=y0+0.5;y<y1;y+=0.5) g.box((x0+x1)/2,y,zz,w-0.02,0.03,0.014,D); } } };
+    if(door){ seg(-1.5,-0.6,0,3); seg(0.6,1.5,0,3); seg(-0.6,0.6,2.2,3); } else seg(-1.5,1.5,0,3); } }); }
+const BMESH={}; for(const t of BUILD.types){ BMESH[t]=[0,1,2].map(k=>bPiece(t,k)); BMESH[t+'G']=bPiece(t,1,[.35,.95,.45]); BMESH[t+'R']=bPiece(t,1,[1,.3,.25]); }
+BMESH.hammer=part(g=>{ g.box(0,0,0.18,0.04,0.04,0.6,[.55,.4,.24]); g.box(0,0,0.46,0.09,0.24,0.1,[.42,.3,.18]); g.box(0,-0.13,0.46,0.1,0.06,0.11,[.5,.49,.47]); });
+Object.defineProperty(Chop,'tool',{configurable:true, get(){ const h=invHeld(); return h==='rock'||h==='axe'||h==='hammer'?h:null; }, set(v){}}); // the hammer swings like the other tools
+{ const dh=Chop.drawHeld; Chop.drawHeld=(set,mid,hr)=>{ if(invHeld()==='hammer'){ if(hr){ set(hr); BMESH.hammer.draw(); } return; } dh(set,mid,hr); }; }
+const bL=(p,lx,lz)=>{ const c=Math.cos(p.yaw), s=Math.sin(p.yaw); return [p.x+lx*c+lz*s, p.z-lx*s+lz*c]; }; // a point in a piece's own frame
+function bAt(type,x,z,y,tol){ return BUILD.pieces.find(p=>(p.type===type||(type==='wall'&&p.type==='door')||(type==='door'&&p.type==='wall'))&&Math.abs(p.x-x)<0.4&&Math.abs(p.z-z)<0.4&&Math.abs(p.y-y)<(tol||0.4)); }
+function bSockets(type){ const out=[], plats=BUILD.pieces.filter(p=>p.type==='found'||p.type==='floor');
+  if(type==='found') for(const f of BUILD.pieces) if(f.type==='found') for(const [lx,lz] of [[3,0],[-3,0],[0,3],[0,-3]]){ const [x,z]=bL(f,lx,lz); out.push({x,z,y:f.y,yaw:f.yaw}); }
+  if(type==='wall'||type==='door') for(const f of plats) for(const [lx,lz,dy] of [[0,1.5,0],[0,-1.5,0],[1.5,0,1],[-1.5,0,1]]){ const [x,z]=bL(f,lx,lz); out.push({x,z,y:f.y,yaw:f.yaw+dy*Math.PI/2}); }
+  if(type==='floor'){ for(const f of plats) if(BUILD.pieces.some(w=>(w.type==='wall'||w.type==='door')&&Math.abs(w.y-f.y)<0.3&&Math.hypot(w.x-f.x,w.z-f.z)<1.7)) out.push({x:f.x,z:f.z,y:f.y+3,yaw:f.yaw}); // over a room with walls
+    for(const f of BUILD.pieces) if(f.type==='floor') for(const [lx,lz] of [[3,0],[-3,0],[0,3],[0,-3]]){ const [x,z]=bL(f,lx,lz); out.push({x,z,y:f.y,yaw:f.yaw}); } } // or reaching out from another floor
+  return out.filter(s=>!bAt(type,s.x,s.z,s.y)); }
+function bFree(x,z,yaw){ // a foundation on open ground: how high its top sits, and whether it fits
+  let hi=-1e9, lo=1e9; for(const [lx,lz] of [[0,0],[1.4,1.4],[-1.4,1.4],[1.4,-1.4],[-1.4,-1.4],[1.4,0],[-1.4,0],[0,1.4],[0,-1.4]]){ const c=Math.cos(yaw), s=Math.sin(yaw), h=groundAt(x+lx*c+lz*s,z-lx*s+lz*c); hi=Math.max(hi,h); lo=Math.min(lo,h); }
+  const ok=lo>WATER+0.2&&hi-lo<2.6&&!BUILD.pieces.some(p=>p.type==='found'&&Math.hypot(p.x-x,p.z-z)<3.3)&&!World.treesNear(x,z).some(o=>Math.hypot(o.x-x,o.z-z)<(o.hx!=null?Math.max(o.hx,o.hz)+2.1:(o.r||0.5)+1.7));
+  return {y:hi+0.15,ok}; }
+function bChoose(){ const type=BUILD.types[BUILD.sel], A=placeSpot('fire'); let best=null, bd=2.6; // snap to the nearest open spot, or a foundation on open ground
+  for(const s of bSockets(type)){ const d=Math.hypot(s.x-A.x,s.z-A.z)+s.y*0.01; if(d<bd){ bd=d; best=s; } }
+  if(best){ let ok=true; if(type==='found'){ let lo=1e9; for(const [lx,lz] of [[0,0],[1.4,1.4],[-1.4,1.4],[1.4,-1.4],[-1.4,-1.4]]){ const [x,z]=bL(best,lx,lz); lo=Math.min(lo,groundAt(x,z)); } ok=lo>WATER+0.2&&lo>best.y-3.1&&groundAt(best.x,best.z)<best.y+0.3; }
+    return {type,...best,ok:ok&&Inv.wood>=BUILD.cost[type]}; }
+  if(type!=='found') return {type,x:A.x,z:A.z,y:groundAt(A.x,A.z),yaw:A.yaw,ok:false,why:'Needs a foundation or floor to sit on'};
+  const f=bFree(A.x,A.z,A.yaw); return {type,x:A.x,z:A.z,y:f.y,yaw:A.yaw,ok:f.ok&&Inv.wood>=BUILD.cost.found,why:f.ok?'':'Ground too uneven, or something in the way'}; }
+function bCols(p){ const c=Math.cos(p.yaw), s=Math.sin(p.yaw); // the boxes you bump into: foundations you can stand on, walls that stop you, doorways with a gap to walk through
+  if(p.type==='found') return [{x:p.x,z:p.z,hx:1.5,hz:1.5,c,s,top:p.y,built:1}];
+  if(p.type==='wall') return [{x:p.x,z:p.z,hx:1.5,hz:0.12,c,s,top:p.y+3,built:1}];
+  if(p.type==='door') return [-1.05,1.05].map(lx=>{ const [x,z]=bL(p,lx,0); return {x,z,hx:0.45,hz:0.12,c,s,top:p.y+3,built:1}; });
+  if(p.type==='floor') return [{x:p.x,z:p.z,hx:1.5,hz:1.5,c,s,top:p.y+0.03,bot:p.y-0.22,built:1}]; // a slab with an underside: you stand on top of it and walk about beneath it
+  return []; }
+function bAttach(p){ for(const o of p.cols||[]){ const c=World.chunks.get(World.key(Math.floor(o.x/CHUNK),Math.floor(o.z/CHUNK))); if(c&&!c.trees.includes(o)){ c.trees.push(o); World.tn.clear(); } } } // into the chunk's obstacle list, so you, the camera and the animals all respect it
+function bDetach(p){ for(const o of p.cols||[]){ const c=World.chunks.get(World.key(Math.floor(o.x/CHUNK),Math.floor(o.z/CHUNK))); if(c){ const i=c.trees.indexOf(o); if(i>=0) c.trees.splice(i,1); } } World.tn.clear(); }
+function bPlace(){ const q=BUILD.prev; if(!q) return; if(!q.ok){ rockSay(q.why||(Inv.wood<BUILD.cost[q.type]?'Need '+BUILD.cost[q.type]+' wood':'Can\'t build there')); return; }
+  Inv.wood-=BUILD.cost[q.type]; const p={type:q.type,x:q.x,z:q.z,y:q.y,yaw:q.yaw,tier:0,seed:SEED}; p.cols=bCols(p); BUILD.pieces.push(p); bAttach(p);
+  rockSay(BUILD.names[q.type]+' placed (twig)'); if(typeof SFX!=='undefined'){ SFX.hitSmall(q.x,q.z); SFX.step('wood',q.x,q.z); } }
+function bAim(){ return bRay()||bAimNear(); } // the piece under the middle of the view; the old nearby guess when the view points at none
+function bRay(){ const e=Cam.eye, g=Cam.tgt; if(!e||!g) return null; let dx=g[0]-e[0], dy=g[1]-e[1], dz=g[2]-e[2]; const L=Math.hypot(dx,dy,dz)||1; dx/=L; dy/=L; dz/=L;
+  const t0=Math.max(0,L-0.6); let best=null, bt=L+7; // starts at the player, so nothing behind them is picked, and reaches about 7 m out
+  for(const p of BUILD.pieces){ if(p.seed!==SEED) continue; const c=Math.cos(p.yaw), s=Math.sin(p.yaw), ox=e[0]-p.x, oz=e[2]-p.z;
+    const B=p.type==='found'?[1.5,p.y-3.2,p.y,1.5]:p.type==='floor'?[1.5,p.y-0.3,p.y+0.05,1.5]:[1.5,p.y,p.y+3,0.18];
+    const O=[ox*c-oz*s,e[1],ox*s+oz*c], D=[dx*c-dz*s,dy,dx*s+dz*c], lo=[-B[0],B[1],-B[3]], hi=[B[0],B[2],B[3]]; let tn=-1e9, tf=1e9;
+    for(let k=0;k<3;k++){ if(Math.abs(D[k])<1e-6){ if(O[k]<lo[k]||O[k]>hi[k]){ tn=1e9; break; } continue; } let a=(lo[k]-O[k])/D[k], b=(hi[k]-O[k])/D[k]; if(a>b){ const q=a; a=b; b=q; } tn=Math.max(tn,a); tf=Math.min(tf,b); }
+    if(tn<=tf&&tf>=t0){ const t=Math.max(tn,t0); if(t<bt){ bt=t; best=p; } } }
+  return best; }
+function bAimNear(){ const A=placeSpot('fire'); let best=null, bd=2.8; for(const p of BUILD.pieces){ const d=Math.hypot(p.x-A.x,p.z-A.z)+(p.type==='found'?0.6:0)+Math.max(0,p.y-P.y-2)*0.3; if(d<bd&&Math.hypot(p.x-P.x,p.z-P.z)<6){ bd=d; best=p; } } return best; } // the piece the hammer is pointed at
+function bUpgrade(){ const p=bAim(); if(!p) return; if(p.tier>=2){ rockSay('Already stone'); return; }
+  const n=BUILD.up[p.tier][p.type], need=p.tier===0?'wood':'rock'; if(Inv[need]<n){ rockSay('Need '+n+(need==='wood'?' wood':' stones')+' to upgrade'); return; }
+  Inv[need]-=n; p.tier++; rockSay(BUILD.names[p.type]+' upgraded to '+BUILD.tierName[p.tier]); if(typeof SFX!=='undefined'){ SFX.hitBig(p.x,p.z); SFX.pickup(p.x,p.z); }
+  for(let i=0;i<10;i++) dirt(p.x+(Math.random()-0.5)*2,p.y+(p.type==='found'?0.1:1.5),p.z+(Math.random()-0.5)*2,(Math.random()-0.5)*2,1+Math.random()*2,(Math.random()-0.5)*2); }
+function bDemolish(){ const p=bAim(); if(!p) return; if(BUILD.pieces.some(q=>q!==p&&q.y>p.y+0.5&&Math.hypot(q.x-p.x,q.z-p.z)<1.7)){ rockSay('Take down what sits on it first'); return; }
+  bDetach(p); BUILD.pieces.splice(BUILD.pieces.indexOf(p),1); const back=Math.floor(BUILD.cost[p.type]/2); Inv.wood+=back; rockSay(BUILD.names[p.type]+' taken down (+'+back+' wood)'); if(typeof SFX!=='undefined') SFX.crash(p.x,p.z); }
+{ const prev=rockImpact; rockImpact=function(){ if(invHeld()==='hammer'){ bUpgrade(); return; } return prev(); }; } // a hammer blow upgrades the piece instead of hitting a tree
+addEventListener('mousedown',e=>{ if(e.button!==2||Inv.open||!document.pointerLockElement) return; const h=invHeld(); // right-click: next piece with the plan, take a piece down with the hammer
+  if(h==='plan'){ BUILD.sel=(BUILD.sel+1)%BUILD.types.length; rockSay(BUILD.names[BUILD.types[BUILD.sel]]+' \u2014 '+BUILD.cost[BUILD.types[BUILD.sel]]+' wood'); if(typeof SFX!=='undefined') SFX.ui(true); }
+  else if(h==='hammer') bDemolish(); });
+addEventListener('contextmenu',e=>{ if(document.pointerLockElement) e.preventDefault(); });
+let bWas=false;
+function updateBuild(dt){ const h=invHeld(), want=!!(Chop.want||Chop.mouse);
+  BUILD.prev=h==='plan'&&!Inv.open?bChoose():null;
+  if(h==='plan'&&want&&!bWas&&!Inv.open) bPlace(); bWas=want;
+  if((BUILD.colT-=dt)<=0){ BUILD.colT=1; for(const p of BUILD.pieces){ if(p.seed!==SEED) continue; bAttach(p); } } // chunks that were rebuilt get their pieces' obstacles back
+  if(BUILD.pieces.length&&BUILD.pieces[0].seed!==SEED){ for(const p of BUILD.pieces) bDetach(p); BUILD.pieces.length=0; }
+  if((h==='plan'&&BUILD.prev)||h==='hammer'){ const q=BUILD.prev, a=h==='hammer'?bAim():null; let t;
+    if(h==='plan') t=BUILD.names[q.type]+' ('+BUILD.cost[q.type]+' wood) \u2014 '+(q.ok?'click to place':(q.why||'need more wood'))+'\nRight-click: next piece \u00b7 Wheel: distance \u00b7 Q: rotate';
+    else t=a?(BUILD.tierName[a.tier]+' '+BUILD.names[a.type]+(a.tier<2?' \u2014 click: upgrade to '+BUILD.tierName[a.tier+1]+' ('+BUILD.up[a.tier][a.type]+(a.tier===0?' wood':' stones')+')':'')+'\nRight-click: take it down'):'Point at a building piece';
+    const txt=(Inv.msgT>0?Inv.msg+'\n':'')+t+'\nI: inventory & crafting'; if(chopHud.textContent!==txt) chopHud.textContent=txt; } }
+function drawBuild(uM,near){ const set=m=>gl.uniformMatrix4fv(uM||shader.u.uModel,false,m), main=!uM||uM===shader.u.uModel, R=near||110;
+  for(const p of BUILD.pieces){ if(p.seed!==SEED||Math.abs(p.x-P.x)>R||Math.abs(p.z-P.z)>R) continue; set(M4.chain(M4.trans(p.x,p.y,p.z),M4.rotY(p.yaw))); BMESH[p.type][p.tier].draw(); }
+  const q=BUILD.prev||(invHeld()==='hammer'&&!Inv.open?(a=>a&&{type:a.type,x:a.x,y:a.y,z:a.z,yaw:a.yaw,hl:1,ok:a.tier<2&&Inv[a.tier===0?'wood':'rock']>=BUILD.up[a.tier][a.type]})(bAim()):null); if(!main||!q) return; const u=shader.u, t=performance.now()/1000; // with the hammer: the piece you'd upgrade glows green, or red when you can't // the see-through green (fits) or red (doesn't) ghost
+  const wasB=gl.isEnabled(gl.BLEND), bs=gl.getParameter(gl.BLEND_SRC_RGB), bd=gl.getParameter(gl.BLEND_DST_RGB);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2,-8); gl.uniform1f(u.uAlpha,0.4+0.08*Math.sin(t*4)); gl.uniform1f(u.uEmit,0.5);
+  set(M4.chain(M4.trans(q.x,q.y,q.z),M4.rotY(q.yaw),q.hl?M4.scale(1.03,1.02,1.4):M4.ident())); BMESH[q.type+(q.ok?'G':'R')].draw();
+  gl.disable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(0,0); gl.uniform1f(u.uEmit,0); gl.uniform1f(u.uAlpha,1); gl.depthMask(true); gl.blendFunc(bs,bd); if(!wasB) gl.disable(gl.BLEND); }
+{ const uh=updateHunters, dh=drawHunters; updateHunters=function(dt){ uh(dt); updateBuild(dt); }; drawHunters=function(uM,near){ dh(uM,near); drawBuild(uM,near); }; } // runs and draws alongside everything else
+{ const ii=invIcon; invIcon=function(id,big){ const k=big?1:0.8, w=v=>Math.round(v*k)+'px'; // slot pictures for the new tools
+  if(id==='plan') return `<div style="width:${w(28)};height:${w(24)};background:#3d6fa8;border:2px solid #cfe0f2;border-radius:2px;background-image:linear-gradient(#cfe0f2 1px,transparent 1px),linear-gradient(90deg,#cfe0f2 1px,transparent 1px);background-size:${w(7)} ${w(7)}"></div>`;
+  if(id==='hammer') return `<div style="position:relative;width:${w(30)};height:${w(30)}"><div style="position:absolute;left:44%;top:22%;width:14%;height:76%;background:#8a5f36;border-radius:2px;transform:rotate(-20deg)"></div><div style="position:absolute;left:18%;top:6%;width:62%;height:28%;background:#6b4b2c;border-radius:3px;transform:rotate(-20deg)"></div></div>`;
+  return ii(id,big); }; }
+// ---------- building, more pieces: stairs up to the next level, a wall with a window, and a wooden door you hang in a doorway and open with E ----------
+BUILD.types.splice(3,0,'window'); BUILD.types.push('stairs'); // order when you right-click: foundation, wall, doorway, window, floor, stairs
+Object.assign(BUILD.names,{window:'Window Wall',stairs:'Stairs'}); Object.assign(BUILD.cost,{window:20,stairs:30});
+Object.assign(BUILD.up[0],{window:50,stairs:60}); Object.assign(BUILD.up[1],{window:4,stairs:5});
+const wallish=t=>t==='wall'||t==='door'||t==='window'; // pieces that sit on an edge
+function bPiece2(type,tier,col){ return part(g=>{ const C=col||BT[tier].a, D=col||BT[tier].b;
+  const seg=(x0,x1,y0,y1)=>{ const w=x1-x0, h=y1-y0; // the same panel the walls are made of
+    if(tier===0&&!col){ for(const x of [x0+0.06,x1-0.06]) g.box(x,y0+h/2,0,0.1,h,0.12,D); for(const y of [y0+0.06,y1-0.06]) g.box((x0+x1)/2,y,0,w,0.1,0.12,C); limb(g,[x0,y0,0],[x1,y1,0],0.04,0.04,C); limb(g,[x0,y1,0],[x1,y0,0],0.04,0.04,C); }
+    else { g.box((x0+x1)/2,y0+h/2,0,w,h,0.2,C); for(const zz of [0.11,-0.11]){ if(!col&&tier===1) for(let x=x0+0.3;x<x1-0.1;x+=0.3) g.box(x,y0+h/2-0.005,zz,0.02,h-0.02,0.014,D); if(!col&&tier===2) for(let y=y0+0.5;y<y1;y+=0.5) g.box((x0+x1)/2,y,zz,w-0.02,0.03,0.014,D); } } };
+  if(type==='window'){ seg(-1.5,-0.6,0,3); seg(0.6,1.5,0,3); seg(-0.6,0.6,0,1.0); seg(-0.6,0.6,2.0,3); // a square opening at chest height
+    if(!col) g.box(0,1.0,0.02,1.24,0.06,0.3,tier===2?[.42,.41,.39]:[.42,.3,.18]); } // the sill
+  else if(type==='stairs'){ // a straight flight: ten steps rising 3 m along the piece's +z
+    for(let i=0;i<10;i++){ const z=-1.4+0.14+i*0.28, y=0.3*(i+1); if(tier===0&&!col){ g.box(0,y-0.05,z,1.36,0.08,0.24,i%2?C:D); } else g.box(0,y/2,z,1.36,y,0.28,i%2?C:D); }
+    for(const x of [-0.72,0.72]) limb(g,[x,0,-1.4],[x,3,1.4],0.07,0.07,D); } }); } // side stringers
+for(const t of ['window','stairs']){ BMESH[t]=[0,1,2].map(k=>bPiece2(t,k)); BMESH[t+'G']=bPiece2(t,1,[.35,.95,.45]); BMESH[t+'R']=bPiece2(t,1,[1,.3,.25]); }
+BMESH.doorPanel=part(g=>doorGeo(g,null,0)); // planks, ledges, a brace and an iron handle; hinged at its left edge
+bAt=function(type,x,z,y,tol){ return BUILD.pieces.find(p=>(p.type===type||(wallish(type)&&wallish(p.type)))&&Math.abs(p.x-x)<0.4&&Math.abs(p.z-z)<0.4&&Math.abs(p.y-y)<(tol||0.4)); };
+const bStairsAt=(x,z,y)=>BUILD.pieces.find(p=>p.type==='stairs'&&Math.abs(p.x-x)<0.4&&Math.abs(p.z-z)<0.4&&Math.abs(p.y-y)<0.4); // stairs standing on this cell
+bSockets=function(type){ const out=[], plats=BUILD.pieces.filter(p=>p.type==='found'||p.type==='floor');
+  if(type==='found') for(const f of BUILD.pieces) if(f.type==='found') for(const [lx,lz] of [[3,0],[-3,0],[0,3],[0,-3]]){ const [x,z]=bL(f,lx,lz); out.push({x,z,y:f.y,yaw:f.yaw}); }
+  if(wallish(type)) for(const f of plats) for(const [lx,lz,dy] of [[0,1.5,0],[0,-1.5,0],[1.5,0,1],[-1.5,0,1]]){ const [x,z]=bL(f,lx,lz); out.push({x,z,y:f.y,yaw:f.yaw+dy*Math.PI/2}); }
+  if(type==='floor'){ for(const f of plats) if(!bStairsAt(f.x,f.z,f.y)&&BUILD.pieces.some(w=>wallish(w.type)&&Math.abs(w.y-f.y)<0.3&&Math.hypot(w.x-f.x,w.z-f.z)<1.7)) out.push({x:f.x,z:f.z,y:f.y+3,yaw:f.yaw}); // over a room with walls (not over stairs)
+    for(const f of BUILD.pieces) if(f.type==='floor') for(const [lx,lz] of [[3,0],[-3,0],[0,3],[0,-3]]){ const [x,z]=bL(f,lx,lz); out.push({x,z,y:f.y,yaw:f.yaw}); } // or reaching out from another floor
+    for(const s of BUILD.pieces) if(s.type==='stairs'){ const [x,z]=bL(s,0,3); out.push({x,z,y:s.y+3,yaw:s.yaw}); } } // or a landing where the stairs come out at the top
+  if(type==='stairs'){ const yaw=Cam.yaw; for(const f of plats){ if(bStairsAt(f.x,f.z,f.y)||BUILD.pieces.some(q=>q.type==='floor'&&Math.abs(q.y-f.y-3)<0.4&&Math.hypot(q.x-f.x,q.z-f.z)<0.4)) continue; // a free cell with open space above it
+      let best=f.yaw, bd=9; for(let k=0;k<4;k++){ const a=f.yaw+k*Math.PI/2, d=Math.abs(Math.atan2(Math.sin(a-yaw),Math.cos(a-yaw))); if(d<bd){ bd=d; best=a; } } out.push({x:f.x,z:f.z,y:f.y,yaw:best}); } } // climbs the way you're looking
+  return out.filter(s=>type==='stairs'||(!bAt(type,s.x,s.z,s.y)&&!(type==='floor'&&bStairsAt(s.x,s.z,s.y-3)))); }; // no floor over a stairwell
+bCols=function(p){ const c=Math.cos(p.yaw), s=Math.sin(p.yaw);
+  if(p.type==='found') return [{x:p.x,z:p.z,hx:1.5,hz:1.5,c,s,top:p.y,built:1}];
+  if(p.type==='wall'||p.type==='window') return [{x:p.x,z:p.z,hx:1.5,hz:0.12,c,s,top:p.y+3,built:1}];
+  if(p.type==='door'){ const o=[-1.05,1.05].map(lx=>{ const [x,z]=bL(p,lx,0); return {x,z,hx:0.45,hz:0.12,c,s,top:p.y+3,built:1}; });
+    if(p.dr&&!p.dr.open) o.push({x:p.x,z:p.z,hx:0.62,hz:0.08,c,s,top:p.y+2.2,built:1}); return o; } // a shut door fills the gap
+  if(p.type==='floor') return [{x:p.x,z:p.z,hx:1.5,hz:1.5,c,s,top:p.y+0.03,bot:p.y-0.22,built:1}];
+  if(p.type==='stairs'){ const o=[]; for(let i=0;i<10;i++){ const [x,z]=bL(p,0,-1.4+0.14+i*0.28); o.push({x,z,hx:0.68,hz:0.14,c,s,top:p.y+0.3*(i+1),bot:p.y-0.05,built:1}); } return o; } // one step after another, each low enough to step up onto
+  return []; };
+bRay=function(){ const e=Cam.eye, g=Cam.tgt; if(!e||!g) return null; let dx=g[0]-e[0], dy=g[1]-e[1], dz=g[2]-e[2]; const L=Math.hypot(dx,dy,dz)||1; dx/=L; dy/=L; dz/=L;
+  const t0=Math.max(0,L-0.6); let best=null, bt=L+7;
+  for(const p of BUILD.pieces){ if(p.seed!==SEED) continue; const c=Math.cos(p.yaw), s=Math.sin(p.yaw), ox=e[0]-p.x, oz=e[2]-p.z;
+    const B=p.type==='found'?[1.5,p.y-3.2,p.y,1.5]:p.type==='floor'?[1.5,p.y-0.3,p.y+0.05,1.5]:p.type==='stairs'?[0.75,p.y,p.y+3,1.45]:[1.5,p.y,p.y+3,0.18];
+    const O=[ox*c-oz*s,e[1],ox*s+oz*c], D=[dx*c-dz*s,dy,dx*s+dz*c], lo=[-B[0],B[1],-B[3]], hi=[B[0],B[2],B[3]]; let tn=-1e9, tf=1e9;
+    for(let k=0;k<3;k++){ if(Math.abs(D[k])<1e-6){ if(O[k]<lo[k]||O[k]>hi[k]){ tn=1e9; break; } continue; } let a=(lo[k]-O[k])/D[k], b=(hi[k]-O[k])/D[k]; if(a>b){ const q=a; a=b; b=q; } tn=Math.max(tn,a); tf=Math.min(tf,b); }
+    if(tn<=tf&&tf>=t0){ const t=Math.max(tn,t0); if(t<bt){ bt=t; best=p; } } }
+  return best; };
+{ const bc=bChoose; bChoose=function(){ const q=bc(); if(q&&q.type==='stairs'&&!q.ok&&!q.why&&Inv.wood>=BUILD.cost.stairs) q.why='Needs a free foundation or floor with open space above'; return q; }; }
+{ const bd=bDemolish; bDemolish=function(){ const p=bAim(); if(p&&(p.type==='found'||p.type==='floor')&&bStairsAt(p.x,p.z,p.y)){ rockSay('Take the stairs down first'); return; } if(p&&p.type==='door'&&p.dr){ p.dr=null; bDetach(p); p.cols=bCols(p); bAttach(p); Inv.wood+=15; rockSay('Door taken down (+15 wood)'); if(typeof SFX!=='undefined') SFX.hitSmall(p.x,p.z); return; } bd(); }; } // a hung door comes down first
+// the wooden door: crafted, carried, hung in a doorway
+Object.assign(ITEMS,{woodDoor:{name:'Wooden Door',max:3}}); 
+{ const ii=invIcon; invIcon=function(id,big){ const k=big?1:0.8, w=v=>Math.round(v*k)+'px';
+  if(id==='woodDoor') return `<div style="position:relative;width:${w(20)};height:${w(30)};background:#8a5f36;border:2px solid #5d3f22;border-radius:2px"><div style="position:absolute;right:3px;top:45%;width:4px;height:5px;background:#333"></div></div>`; return ii(id,big); }; }
+function bDoorway(){ const a=bAim(); if(a&&a.type==='door'&&!a.dr) return a; let best=null, bd=4; for(const p of BUILD.pieces) if(p.type==='door'&&!p.dr){ const d=Math.hypot(p.x-P.x,p.z-P.z); if(d<bd){ bd=d; best=p; } } return best; } // the empty doorway you're looking at, or the nearest one
+let doorWas=false;
+function updateBuild2(dt){ const h=invHeld(), want=!!(Chop.want||Chop.mouse);
+  if(h==='woodDoor'&&want&&!doorWas&&!Inv.open){ const p=bDoorway(); if(p){ p.dr={open:false,ang:0}; bDetach(p); p.cols=bCols(p); bAttach(p); const s=Inv.slots[Inv.sel]; s.n--; if(!s.n) Inv.slots[Inv.sel]=null; rockSay('Door hung \u2014 E opens it'); if(typeof SFX!=='undefined'){ SFX.hitSmall(p.x,p.z); SFX.step('wood',p.x,p.z); } } else rockSay('Look at an empty doorway'); }
+  doorWas=want;
+  for(const p of BUILD.pieces) if(p.dr){ const t=p.dr.open?1.55:0; p.dr.ang+=(t-p.dr.ang)*(1-Math.exp(-dt*7)); } // swings open and shut
+  let extra='';
+  if(h==='plan'&&BUILD.prev){ const cat=bCat(); extra=cat.name+': '+cat.items.map(t=>t===BUILD.types[BUILD.sel]?'['+BUILD.names[t]+']':BUILD.names[t]).join(' \u00b7 ')+'\nF: building menu'; } // every piece, the chosen one in brackets
+  else if(h==='woodDoor') extra=bDoorway()?'Click: hang the door in this doorway':'Look at an empty doorway';
+  if(extra&&!chopHud.textContent.includes(extra)) chopHud.textContent=chopHud.textContent.replace(/\nI: inventory & crafting$/,'')+'\n'+extra+'\nI: inventory & crafting'; }
+addEventListener('keydown',e=>{ if(e.repeat||e.code!=='KeyE'||Inv.open||Inv.nearS) return; let best=null, bd=2.6; // E near a door: open or shut it
+  for(const p of BUILD.pieces) if(p.dr){ const d=Math.hypot(p.x-P.x,p.z-P.z); if(d<bd&&Math.abs(p.y-P.y)<2){ bd=d; best=p; } }
+  if(!best) return; best.dr.open=!best.dr.open; bDetach(best); best.cols=bCols(best); bAttach(best); rockSay(best.dr.open?'Door opened':'Door closed');
+  if(typeof SFX!=='undefined'){ SFX.ui(true); SFX.step('wood',best.x,best.z); } });
+function drawBuild2(uM,near){ const set=m=>gl.uniformMatrix4fv(uM||shader.u.uModel,false,m), R=near||110;
+  for(const p of BUILD.pieces){ if(!p.dr||p.seed!==SEED||Math.abs(p.x-P.x)>R||Math.abs(p.z-P.z)>R) continue; set(M4.chain(M4.trans(p.x,p.y,p.z),M4.rotY(p.yaw),M4.trans(-0.6,0,0),M4.rotY(p.dr.ang))); BMESH.doorPanel.draw(); } }
+{ const uh=updateHunters, dh=drawHunters; updateHunters=function(dt){ uh(dt); updateBuild2(dt); }; drawHunters=function(uM,near){ dh(uM,near); drawBuild2(uM,near); }; } // runs and draws after the rest of the building code
+// ---------- the building menu: F with the plan opens it; click a group (right-click then cycles inside it) or a piece straight away. The wooden door is a plan piece ----------
+BUILD.types.push('wooddoor'); BUILD.names.wooddoor='Wooden Door'; BUILD.cost.wooddoor=30; BUILD.up[0].wooddoor=0; BUILD.up[1].wooddoor=0;
+BUILD.cats=[{name:'Foundations',items:['found']},{name:'Walls',items:['wall','door','window']},{name:'Floors & Stairs',items:['floor','stairs']},{name:'Doors',items:['wooddoor']}]; BUILD.cat=0; BUILD.menu=false;
+function bCat(){ const t=BUILD.types[BUILD.sel]; let c=BUILD.cats[BUILD.cat]; if(!c||!c.items.includes(t)){ BUILD.cat=Math.max(0,BUILD.cats.findIndex(k=>k.items.includes(t))); c=BUILD.cats[BUILD.cat]; } return c; }
+function doorGeo(g,col,ox){ const C=col||[.55,.38,.22], D=col||[.42,.29,.16]; g.box(ox+0.6,1.09,0,1.18,2.18,0.08,C);
+  for(const z of [0.05,-0.05]){ for(const y of [0.4,1.8]) g.box(ox+0.6,y,z,1.1,0.14,0.03,D); limb(g,[ox+0.08,0.45,z*1.1],[ox+1.12,1.75,z*1.1],0.04,0.04,D); g.box(ox+1.02,1.05,z*1.4,0.06,0.16,0.05,col||[.3,.3,.32]); } }
+BMESH.wooddoorG=part(g=>doorGeo(g,[.35,.95,.45],-0.6)); BMESH.wooddoorR=part(g=>doorGeo(g,[1,.3,.25],-0.6));
+function bDoorFor(){ const a=bAim(); if(a&&a.type==='door'&&!a.dr&&a.seed===SEED) return a; const A=placeSpot('fire'); let best=null, bd=3;
+  for(const p of BUILD.pieces) if(p.type==='door'&&!p.dr&&p.seed===SEED){ const d=Math.hypot(p.x-A.x,p.z-A.z)+Math.abs(p.y+1-P.y)*0.3; if(d<bd&&Math.hypot(p.x-P.x,p.z-P.z)<6){ bd=d; best=p; } } return best; }
+{ const bc=bChoose; bChoose=function(){ if(BUILD.types[BUILD.sel]!=='wooddoor') return bc(); const p=bDoorFor(), A=placeSpot('fire');
+  if(!p) return {type:'wooddoor',x:A.x,z:A.z,y:groundAt(A.x,A.z),yaw:A.yaw,ok:false,why:'Look at an empty doorway'};
+  return {type:'wooddoor',x:p.x,z:p.z,y:p.y,yaw:p.yaw,ok:Inv.wood>=BUILD.cost.wooddoor,why:'',door:p}; }; }
+{ const bp=bPlace; bPlace=function(){ const q=BUILD.prev; if(!q||q.type!=='wooddoor') return bp(); if(!q.ok){ rockSay(q.why||'Need '+BUILD.cost.wooddoor+' wood'); return; }
+  const p=q.door; Inv.wood-=BUILD.cost.wooddoor; p.dr={open:false,ang:0}; bDetach(p); p.cols=bCols(p); bAttach(p); rockSay('Wooden Door hung \u2014 E opens it'); if(typeof SFX!=='undefined'){ SFX.hitSmall(p.x,p.z); SFX.step('wood',p.x,p.z); } }; }
+const bBtn=(on,head)=>`font:600 ${head?14:13}px system-ui,sans-serif;padding:${head?7:6}px 10px;border-radius:4px;cursor:pointer;text-align:left;border:2px solid ${on?'#f1cf6e':'#5a4630'};background:${on?'#6b5230':head?'#3f3121':'#2f251a'};color:#fff3d6`;
+const bMenu=document.createElement('div'); bMenu.style.cssText='position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.35);color:#f3e3c0;font:600 13px system-ui,sans-serif'; document.body.appendChild(bMenu);
+function bMenuDraw(){ const cur=BUILD.types[BUILD.sel]; bCat();
+  const cols=BUILD.cats.map((c,ci)=>`<div style='display:flex;flex-direction:column;gap:6px;min-width:150px'><button data-bcat='${ci}' style='${bBtn(ci===BUILD.cat,true)}'>${c.name}</button>${c.items.map(t=>`<button data-bpiece='${t}' style='${bBtn(t===cur)}'>${BUILD.names[t]}<br><span style='font-size:11px;opacity:.75'>${BUILD.cost[t]} wood</span></button>`).join('')}</div>`).join('');
+  bMenu.innerHTML=`<div style='background:rgba(24,18,10,.92);border:2px solid #6b5536;border-radius:8px;padding:14px 16px;max-width:96vw'><div style='display:flex;justify-content:space-between;gap:20px;margin-bottom:10px'><span style='font-size:16px'>Building Plan</span><span style='opacity:.6;font-size:12px'>Click a group (right-click then cycles it) or a piece \u00b7 F / Esc closes</span></div><div style='display:flex;gap:12px'>${cols}</div></div>`; }
+function bMenuOpen(){ BUILD.menu=true; bMenuDraw(); bMenu.style.display='flex'; Chop.want=false; Chop.mouse=false; if(document.pointerLockElement) document.exitPointerLock(); if(typeof SFX!=='undefined') SFX.ui(true); }
+function bMenuClose(relock){ BUILD.menu=false; bMenu.style.display='none'; Chop.want=false; Chop.mouse=false;
+  if(relock&&canvas.requestPointerLock){ try{ const r=canvas.requestPointerLock(); if(r&&r.catch) r.catch(()=>{}); }catch(e){} } }
+bMenu.addEventListener('mousedown',e=>{ e.stopPropagation(); e.preventDefault(); const b=e.target.closest&&e.target.closest('button');
+  if(!b){ if(e.target===bMenu) bMenuClose(true); return; }
+  let t; if(b.dataset.bcat!=null){ BUILD.cat=+b.dataset.bcat; t=BUILD.cats[BUILD.cat].items[0]; } else { t=b.dataset.bpiece; BUILD.cat=BUILD.cats.findIndex(c=>c.items.includes(t)); }
+  BUILD.sel=BUILD.types.indexOf(t); rockSay(BUILD.cats[BUILD.cat].name+': '+BUILD.names[t]); if(typeof SFX!=='undefined') SFX.ui(true); bMenuClose(true); });
+bMenu.addEventListener('contextmenu',e=>e.preventDefault());
+addEventListener('keydown',e=>{ if(e.code==='Escape'&&BUILD.menu){ bMenuClose(false); return; } if(e.code!=='KeyF'||e.repeat) return;
+  if(BUILD.menu){ e.stopImmediatePropagation(); e.preventDefault(); bMenuClose(true); return; }
+  if(invHeld()==='plan'&&!Inv.open&&document.pointerLockElement){ e.stopImmediatePropagation(); e.preventDefault(); bMenuOpen(); } },true);
+addEventListener('mousedown',e=>{ if(e.button!==2||Inv.open||BUILD.menu||!document.pointerLockElement||invHeld()!=='plan') return; e.stopImmediatePropagation();
+  const c=bCat(), i=c.items.indexOf(BUILD.types[BUILD.sel]), t=c.items[(i+1)%c.items.length]; BUILD.sel=BUILD.types.indexOf(t);
+  rockSay(c.name+': '+BUILD.names[t]+' \u2014 '+BUILD.cost[t]+' wood'); if(typeof SFX!=='undefined') SFX.ui(true); },true);
+{ const uh=updateHunters; updateHunters=function(dt){ if(BUILD.menu){ Chop.want=false; Chop.mouse=false; if(invHeld()!=='plan') bMenuClose(false); } uh(dt); }; }
 
 
 // ---------- the bear-rhino: a passive beast that wanders, grazes, looks around and lies down ----------
@@ -2515,6 +3047,12 @@ function pegSpot(a){ // open, dry, gentle ground to land on
     if(h>WATER+1.5&&h<32&&sl<0.4&&drakeClear(x,z,2)) return {x,z}; }
   return null;
 }
+// highest thing a pegasus can stand on here: the ground, or a flat rock top no more than a step above its hooves
+function pegTop(x,z,y){ let g=groundAt(x,z);
+  for(const o of World.treesNear(x,z)){ if(o.top>1e8||o.top<=g||o.top>y+0.6) continue;
+    let inside; if(o.r!=null) inside=Math.hypot(x-o.x,z-o.z)<o.r; else { const dx=x-o.x, dz=z-o.z; inside=Math.abs(dx*o.c-dz*o.s)<=o.hx+0.05&&Math.abs(dx*o.s+dz*o.c)<=o.hz+0.05; }
+    if(inside) g=o.top; }
+  return g; }
 function updatePeg(a,dt){
   a.t+=dt; a.timer-=dt;
   const k3=1-Math.exp(-dt*3), gH=groundAt(a.x,a.z), dp=Math.hypot(P.x-a.x,P.z-a.z);
@@ -2570,13 +3108,17 @@ function updatePeg(a,dt){
   const st=Math.hypot(nx-a.x,nz-a.z);
   if(st>1e-4){ const gN=groundAt(nx,nz); if(gN<WATER-0.5||(gN-gH)/st>1.2){ nx=a.x; nz=a.z; a.speed*=0.3; if(a.state==='walk'&&!a.back) a.timer=0; } }
   for(const o of World.treesNear(nx,nz)){
+    if(o.top<1e8&&a.y>=o.top-0.6) continue; // low flat rocks: steps up onto them, like the player does
     if(o.hx!=null){ const q=obPush(o,nx,nz,0.9); if(q){ nx=q[0]; nz=q[1]; } continue; } // slide along cabin walls instead of a round bubble
     const rr=o.r, dx=nx-o.x, dz=nz-o.z, dd=Math.hypot(dx,dz), min=rr+0.6;
     if(dd<min&&dd>1e-4){ nx=o.x+dx/dd*min; nz=o.z+dz/dd*min; }
   }
   a.x=nx; a.z=nz;
-  const sx=Math.sin(a.yaw), sz=Math.cos(a.yaw), gF=groundAt(a.x+sx*0.8,a.z+sz*0.8), gB=groundAt(a.x-sx*0.8,a.z-sz*0.8);
-  a.y=Math.min(groundAt(a.x,a.z),(gF+gB)/2);
+  const sx=Math.sin(a.yaw), sz=Math.cos(a.yaw), gF=pegTop(a.x+sx*0.8,a.z+sz*0.8,a.y), gB=pegTop(a.x-sx*0.8,a.z-sz*0.8,a.y);
+  { const g0=groundAt(a.x,a.z), gC=pegTop(a.x,a.z,a.y); let ty=Math.min(gC,(gF+gB)/2);
+    if(gC>g0+0.01) ty=gC; // standing on a rock top
+    if(Math.max(gC,gF,gB)>g0+0.01&&ty>a.y) ty=lerp(a.y,ty,1-Math.exp(-dt*14)); // ease up the step instead of popping
+    a.y=ty; }
   a.pitch=lerp(a.pitch,clamp(Math.atan2(gB-gF,1.6),-0.35,0.35),k3); a.roll=lerp(a.roll,0,k3);
   { // ripples round the legs wherever it stands or walks in water, like the player's: faint, uneven, stretched along the way it moves
     const wet=groundAt(a.x,a.z)<WATER-0.05, mv=clamp(a.speed/4.5,0,1.3), sx2=Math.sin(a.yaw), sz2=Math.cos(a.yaw);
@@ -3036,7 +3578,7 @@ const Croc={ uM:null, S:1.6,
       set(M4.chain(knee,M4.trans(0,-0.42,0),M4.rotX(-(th+kn)*0.85))); this.foot.draw(); }
   }
 };
-const Crocs=[], CROC_MAX=1; let crocCD=0;
+const Crocs=[], CROC_MAX=1; let crocCD=45; // very rare: every 45 s there is only a 5% chance one appears
 function spawnCroc(minD,maxD){
   for(let i=0;i<12;i++){ const ang=Math.random()*6.28, d=minD+Math.random()*(maxD-minD), x=P.x+Math.cos(ang)*d, z=P.z+Math.sin(ang)*d, h=groundAt(x,z);
     if(h>WATER+0.8&&h<28&&drakeClear(x,z,1.5)){ Crocs.push({x,z,y:h,yaw:Math.random()*6.28,state:'idle',timer:1+Math.random()*3,speed:0,phase:0,amt:0,beat:0,dn:0,jaw:0,hy:0,hp:0,cool:0,t:Math.random()*10}); return; } }
@@ -3529,7 +4071,7 @@ function update(dt,t){
   const PR=0.3, STEP=0.55; // anything up to knee height can be stepped onto
   const STEPN=P.onGround?STEP:0.08; // in the air: no step-up, land only once the feet clear the top
   for(const o of World.treesNear(nx,nz)){
-    if(P.y>=o.top-STEPN) continue; // on top of it, or low enough to step onto
+    if(P.y>=o.top-STEPN||(o.bot!=null&&P.y+1.8<=o.bot+0.05)) continue; // on top of it, low enough to step onto, or a floor overhead (the head bump is handled as a ceiling below)
     if(o.r!=null){
       const dx=nx-o.x, dz=nz-o.z, d=Math.hypot(dx,dz), min=o.r+PR;
       if(d<min&&d>1e-4){ nx=o.x+dx/d*min; nz=o.z+dz/d*min; }
@@ -3598,6 +4140,10 @@ function update(dt,t){
   const wasG=P.onGround, py0=P.y;
   if(P.onGround && Input.down('Space')){ P.vy=inWater?4.2:8.5; P.onGround=false; }
   P.vy-=24*dt; P.y+=P.vy*dt;
+  if(P.vy>0) for(const o of World.treesNear(P.x,P.z)){ // floors and roofs act as a ceiling: the head stops at the underside
+    if(o.bot==null||py0+1.8>o.bot+0.05||P.y+1.8<=o.bot) continue;
+    const dx=P.x-o.x, dz=P.z-o.z;
+    if(Math.abs(dx*o.c-dz*o.s)<=o.hx+0.2&&Math.abs(dx*o.s+dz*o.c)<=o.hz+0.2){ P.y=o.bot-1.8; P.vy=0; } }
   const floor=inWater?Math.max(g,WATER-1.15):g;
   if(P.y<=floor){ if(!P.onGround&&P.vy<-3) P.land=clamp(-P.vy/9,0.3,1); P.y=floor; P.vy=0; P.onGround=true; } else if(P.y>floor+0.05) P.onGround=false;
 
@@ -3650,10 +4196,10 @@ function update(dt,t){
     const CR=0.3, R=dist+4; // gather obstacles all round, so the arm can also be tested a little to either side
     const mnx=tgt[0]-R, mxx=tgt[0]+R, mnz=tgt[2]-R, mxz=tgt[2]+R, inB=a=>a.x>mnx&&a.x<mxx&&a.z>mnz&&a.z<mxz;
     const obs=[], big=[];
-    for(const o of World.treesNear(P.x,P.z)) if(inB(o)) obs.push({o,m:o.r!=null?0:CR+(o.top-groundAt(o.x,o.z)>3?0.55:0)}); // tall boxes are cabins: allow for the roof overhang
-    const add=(a,r,h)=>{ if(inB(a)) big.push([a.x,a.z,r,a.y,a.y+h]); };
-    for(const a of Beasts) add(a,1.1,2.0); for(const a of Crocs) add(a,0.7,3.2); for(const a of Giraffes) add(a,0.7,2.8);
-    for(const a of Golems) if(a.rise>0.3) add(a,1.0,2.6); for(const a of Treants) add(a,0.7,3.5);
+    for(const o of World.treesNear(P.x,P.z)) if(inB(o)){ let m=o.r!=null?0:CR+(o.top-groundAt(o.x,o.z)>3?0.55:0); // tall boxes are cabins: allow for the roof overhang
+      if(o.r==null){ const ddx=tgt[0]-o.x, ddz=tgt[2]-o.z; if(Math.abs(ddx*o.c-ddz*o.s)<o.hx+m&&Math.abs(ddx*o.s+ddz*o.c)<o.hz+m&&tgt[1]<o.top+CR&&(o.bot==null||tgt[1]>o.bot-CR)) m=0; } // standing right up against it: only the wall itself counts, not the margin round it, or it would seem to be behind you
+      obs.push({o,m}); }
+    // creatures don't push the camera in: it passes through them
     const hit=(x,y,z)=>{
       if(y<groundAt(x,z)+0.25) return true;
       for(const {o,m} of obs){ const ddx=x-o.x, ddz=z-o.z;
@@ -3661,7 +4207,7 @@ function update(dt,t){
           if(o.top>1e8){ if(d<o.r+CR) return true; // trunk
             if(o.leaf&&o.s&&o.y!=null&&d<1.1*o.s+CR&&y>o.y+1.9*o.s&&y<o.y+6.6*o.s) return true; } // leafy crown
           else if(d<o.r+CR&&y<o.top+CR) return true; }
-        else if(Math.abs(ddx*o.c-ddz*o.s)<o.hx+m&&Math.abs(ddx*o.s+ddz*o.c)<o.hz+m&&y<o.top+CR) return true; }
+        else if(Math.abs(ddx*o.c-ddz*o.s)<o.hx+m&&Math.abs(ddx*o.s+ddz*o.c)<o.hz+m&&y<o.top+CR&&(o.bot==null||y>o.bot-CR)) return true; } // under a floor or roof is open space
       for(const b of big) if(Math.hypot(x-b[0],z-b[1])<b[2]+CR&&y>b[3]-0.5&&y<b[4]+CR) return true;
       return false; };
     const cast=e=>{ const dx=e[0]-tgt[0], dy=e[1]-tgt[1], dz=e[2]-tgt[2], L=Math.hypot(dx,dy,dz)||1, st=0.12/L;
@@ -3684,7 +4230,7 @@ function update(dt,t){
   for(let i=Beasts.length-1;i>=0;i--){ const a=Beasts[i]; if(Math.hypot(a.x-P.x,a.z-P.z)>170) Beasts.splice(i,1); else updateBeast(a,dt); }
   if(Beasts.length<BEAST_MAX) spawnBeast(60,110);
   for(let i=Drakes.length-1;i>=0;i--){ const a=Drakes[i]; if(Math.hypot(a.x-P.x,a.z-P.z)>230) Drakes.splice(i,1); else updateDrake(a,dt); }
-  drakeCD-=dt; if(Drakes.length<DRAKE_MAX&&drakeCD<=0){ spawnDrake(120); drakeCD=90+Math.random()*90; } // at most one around the player, and long gaps between them
+  drakeCD-=dt; if(Drakes.length<DRAKE_MAX&&drakeCD<=0){ if(Math.random()<0.15) spawnDrake(120); drakeCD=90+Math.random()*90; } // 15% chance per check // at most one around the player, and long gaps between them
   for(let i=Pegs.length-1;i>=0;i--){ const a=Pegs[i]; if(a!==P.ride&&Math.hypot(a.x-P.x,a.z-P.z)>170) Pegs.splice(i,1); else updatePeg(a,dt); }
   if(Pegs.length<PEG_MAX) spawnPeg(60,110);
   for(let i=Golems.length-1;i>=0;i--){ const a=Golems[i]; if(Math.hypot(a.x-P.x,a.z-P.z)>170){ a.carry?.dispose(); Golems.splice(i,1); } else updateGolem(a,dt); }
@@ -3694,7 +4240,7 @@ function update(dt,t){
   for(let i=Snakes.length-1;i>=0;i--){ const a=Snakes[i]; if(Math.hypot(a.x-P.x,a.z-P.z)>170) Snakes.splice(i,1); else updateSnake(a,dt); }
   snakeCD-=dt; if(Snakes.length<SNAKE_MAX&&snakeCD<=0){ spawnSnake(40,80); snakeCD=65+Math.random()*15; }
   for(let i=Crocs.length-1;i>=0;i--){ const a=Crocs[i]; if(Math.hypot(a.x-P.x,a.z-P.z)>170) Crocs.splice(i,1); else updateCroc(a,dt); }
-  crocCD-=dt; if(Crocs.length<CROC_MAX&&crocCD<=0){ spawnCroc(40,80); crocCD=45; }
+  crocCD-=dt; if(Crocs.length<CROC_MAX&&crocCD<=0){ if(Math.random()<0.05) spawnCroc(40,80); crocCD=45; } // 5% chance per check
   for(let i=Giraffes.length-1;i>=0;i--){ const a=Giraffes[i]; if(Math.hypot(a.x-P.x,a.z-P.z)>200) Giraffes.splice(i,1); else updateGiraffe(a,dt); }
   giraffeCD-=dt; if(Giraffes.length<GIRAFFE_MAX&&giraffeCD<=0){ spawnGiraffe(50,100); giraffeCD=40; }
   for(let i=Fishes.length-1;i>=0;i--){ const a=Fishes[i]; if(a!==P.ride&&Math.hypot(a.x-P.x,a.z-P.z)>170) Fishes.splice(i,1); else updateFish(a,dt); }
